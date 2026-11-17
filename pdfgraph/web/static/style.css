@@ -73,6 +73,30 @@ body {
 /* Лента чата (центр). */
 .chat-panel { display: flex; flex-direction: column; }
 
+/* К-1: шапка чата — заголовок панели и сброс диалога. */
+.chat-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.new-dialog {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text-2);
+  font: inherit;
+  font-size: 13px;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+
+.new-dialog:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .feed { flex: 1; overflow-y: auto; display: grid; gap: 18px; align-content: start; }
 
 .message { border-top: 1px solid var(--line-2); padding-top: 12px; }
@@ -256,6 +280,7 @@ body {
   .clarify .option,
   .feedback-toggle,
   .feedback-send,
+  .new-dialog,
   .type-option {
     min-height: 44px;
   }

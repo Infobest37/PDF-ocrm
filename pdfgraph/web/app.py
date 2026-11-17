@@ -16,7 +16,9 @@
 - ``GET /static/...`` — стили и локальный PDF.js 3.11.174 (legacy),
   никаких обращений к CDN в рантайме.
 
-Каждый вопрос пишется в ``web.log`` рядом с базой: время, вопрос, исход.
+Каждый вопрос пишется в ``web.log`` рядом с базой: время, итоговый запрос
+(после разрешения уточнения), исход. Выбор варианта без живой сессии
+пишется исходом ``session-lost`` — его видно отдельно от настоящего отказа.
 
 Ф2.11: журнал промахов — ``POST /api/feedback`` дописывает строку JSON в
 ``feedback.jsonl`` рядом с базой (вопрос, исход, выданные листы,
@@ -61,6 +63,15 @@ templates = Jinja2Templates(directory=str(WEB_DIR / "templates"))
 
 #: Подмена производственной цепочки в тестах (инъекция clarify и т.п.).
 AskFn = Callable[[Store, str, str | None], Answer]
+
+#: К-1: отказ, когда выбор варианта пришёл без живой сессии уточнений.
+#: Искать по одному ярлыку кнопки нельзя — тема вопроса потеряна.
+SESSION_LOST_REASON = "Сессия потеряна, повторите вопрос."
+
+#: К-1: исход в web.log для потерянной сессии. Отличается от ``refusal``,
+#: чтобы разбор журнала не смешивал «сессия потеряна» с настоящим отказом
+#: по документам (в JSON ответа статус остаётся ``refusal``, код 1).
+SESSION_LOST_OUTCOME = "session-lost"
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +119,12 @@ def _production_ask(store: Store, question: str,
 
 
 def _log_web(store_path: str, outcome: str, question: str) -> None:
-    """Аудит вопросов: web.log рядом с базой (Ф2.1, п. 6)."""
+    """Аудит вопросов: web.log рядом с базой (Ф2.1, п. 6).
+
+    ``outcome`` — ``answer``/``refusal``/``clarify``; ``session-lost``
+    (К-1) — выбор варианта без живой сессии, поиска не было. ``question``
+    — итоговый запрос, ушедший в поиск (после разрешения уточнения).
+    """
     log_path = Path(store_path).with_name("web.log")
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with log_path.open("a", encoding="utf-8") as handle:
@@ -261,12 +277,16 @@ def create_app(store_path: str, pdf_dir: str | None = None,
     def api_ask(request: Request, body: AskRequest) -> dict:  # noqa: ANN202
         started = time.perf_counter()
         store = Store(store_path)
+        session_lost = False
         try:
             request.state.question = body.question
             aircraft_type = _base_aircraft_type(store)
-            # Ф1.26: сессия уточнений. Новая (без session_id) — begin_
-            # question; существующая — та же Conversation; выбор варианта
-            # (selected_option) резолвится и ищется дальше.
+            # Ф1.26: сессия уточнений. К-1: каждый вопрос БЕЗ selected_option
+            # начинает новую тему — begin_question сбрасывает current_query,
+            # pending_options и счётчик уточнений даже при живом session_id.
+            # Иначе новый вопрос («Монтаж датчика ДС-11» после «тарировки»)
+            # склеивался с темой прошлого уточнения. Склейка допустима
+            # только для выбора варианта (selected_option).
             session_id = body.session_id or uuid4().hex
             conversation = sessions.setdefault(session_id, Conversation())
             query = body.question
@@ -276,9 +296,16 @@ def create_app(store_path: str, pdf_dir: str | None = None,
                     body.selected_option)
                 if resolved is not None:
                     query = resolved["query"]
-            elif not body.session_id:
+                else:
+                    # К-1: сессии нет (перезапуск сервера, чужая вкладка) —
+                    # по одному ярлыку кнопки не ищем. Ответ — «Сессия
+                    # потеряна, повторите вопрос.» (refusal, код 1).
+                    session_lost = True
+            else:
                 conversation.begin_question(query)
-            answer = ask(store, query, aircraft_type)
+            answer = (Answer(question=query, claims=[], fragments=[],
+                             refusal=True, reason=SESSION_LOST_REASON)
+                      if session_lost else ask(store, query, aircraft_type))
             checks_ok = all(check.ok for check in
                             verify_citations(answer, store))
             citations = _citation_rows(answer, store)
@@ -346,7 +373,10 @@ def create_app(store_path: str, pdf_dir: str | None = None,
             }
         finally:
             store.close()
-        _log_web(store_path, status, body.question)
+        # К-1: в журнал — итоговый запрос, ушедший в поиск; потерянная
+        # сессия пишется отдельным исходом session-lost.
+        _log_web(store_path,
+                 SESSION_LOST_OUTCOME if session_lost else status, query)
         logger.debug("ask done in %.1f ms",
                      (time.perf_counter() - started) * 1000)
         return payload

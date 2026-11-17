@@ -124,6 +124,93 @@ def test_ask_clarify_with_options(tmp_path):
     assert payload["options"][0]["document"] == FX_DOCUMENT
 
 
+# --- К-1: сессия уточнений — новый вопрос и потерянная сессия ------------------
+
+
+def test_new_question_resets_clarification_topic(tmp_path):
+    """К-1: новый вопрос с тем же session_id начинает новую тему.
+
+    Последовательность из прогона агента: «тарировка» → уточнение →
+    «Монтаж датчика ДС-11» (без selected_option, но с тем же session_id)
+    → выбор варианта. Запрос, ушедший в поиск после выбора, обязан
+    содержать ДС-11 и не содержать тему прошлого уточнения.
+    """
+    calls: list[str] = []
+
+    def scripted_ask(store, question, aircraft_type):
+        calls.append(question)
+        if len(calls) > 2:
+            return Answer(question=question, claims=[], fragments=[_frag()])
+        term = "тарировка" if len(calls) == 1 else "ДС-11"
+        return Answer(
+            question=question, claims=[], fragments=[_frag()],
+            clarification={
+                "decision": "clarify",
+                "question": "Уточните изделие",
+                "reason": "несколько вариантов",
+                "options": [{
+                    "id": "1", "label": f"Вариант {term}",
+                    "fragment_ids": [0], "query_terms": [term],
+                }],
+            })
+
+    client, _ = make_client(tmp_path, ask_fn=scripted_ask)
+    first = client.post("/api/ask", json={"question": "тарировка"}).json()
+    assert first["status"] == "clarify"
+    session_id = first["session_id"]
+
+    second = client.post("/api/ask", json={
+        "question": "Монтаж датчика ДС-11",
+        "session_id": session_id}).json()
+    assert second["status"] == "clarify", second
+
+    third = client.post("/api/ask", json={
+        "question": "1", "session_id": session_id,
+        "selected_option": "1"}).json()
+    assert third["status"] == "answer", third
+    assert "ДС-11" in calls[-1]
+    assert "тарировка" not in calls[-1].casefold()
+
+
+def test_selected_option_without_session_reports_lost_session(tmp_path):
+    """К-1: выбор варианта без живой сессии — отказ, а не поиск по ярлыку.
+
+    Сессии нет (перезапуск сервера, чужая вкладка) — искать по одному
+    тексту кнопки нельзя: инженер получает «Сессия потеряна, повторите
+    вопрос.», поиск не запускается. В web.log такой случай пишется
+    исходом session-lost, чтобы не путать с настоящим отказом.
+    """
+    calls: list[str] = []
+
+    def scripted_ask(store, question, aircraft_type):
+        calls.append(question)
+        return Answer(question=question, claims=[], fragments=[_frag()])
+
+    client, store_path = make_client(tmp_path, ask_fn=scripted_ask)
+    payload = client.post("/api/ask", json={
+        "question": "1", "session_id": "нет-такой-сессии",
+        "selected_option": "1"}).json()
+    assert payload["status"] == "refusal"
+    assert payload["exit_code"] == 1
+    assert "Сессия потеряна" in payload["reason"]
+    assert payload["citations"] == []
+    assert calls == []          # поиска по одному ярлыку не было
+    log = Path(store_path).with_name("web.log").read_text(encoding="utf-8")
+    assert "outcome=session-lost" in log
+
+
+def test_new_dialog_button_resets_session(tmp_path):
+    """К-1: sessionId живёт в sessionStorage, кнопка сбрасывает диалог."""
+    client, _ = make_client(tmp_path)
+    html = client.get("/").text
+    assert 'id="new-dialog"' in html
+    app_js = (REPO_ROOT / "pdfgraph" / "web" / "static" /
+              "app.js").read_text(encoding="utf-8")
+    assert "session_id: sessionId" in app_js
+    assert 'sessionId = ""' in app_js
+    assert "removeItem(SESSION_KEY)" in app_js
+
+
 # --- /doc/…/page/N ------------------------------------------------------------
 
 
@@ -167,3 +254,36 @@ def test_web_log_written(tmp_path):
     content = log.read_text(encoding="utf-8")
     assert "радиомаяк ПАРМ-406А" in content
     assert "answer" in content
+
+
+def test_web_log_records_resolved_query(tmp_path):
+    """К-1: в web.log — итоговый запрос, а не только текст кнопки.
+
+    Выбор варианта уточнения ищет по обогащённому запросу; журнал обязан
+    показывать именно его, иначе разбор промахов видит «ТВ3-117» без темы.
+    """
+    calls: list[str] = []
+
+    def scripted_ask(store, question, aircraft_type):
+        calls.append(question)
+        if len(calls) == 1:
+            return Answer(
+                question=question, claims=[], fragments=[_frag()],
+                clarification={
+                    "decision": "clarify", "question": "Уточните изделие",
+                    "reason": "несколько вариантов",
+                    "options": [{"id": "1", "label": "ТВ3-117",
+                                 "fragment_ids": [0],
+                                 "query_terms": ["ТВ3-117"]}],
+                })
+        return Answer(question=question, claims=[], fragments=[_frag()])
+
+    client, store_path = make_client(tmp_path, ask_fn=scripted_ask)
+    first = client.post("/api/ask",
+                        json={"question": "давление масла"}).json()
+    client.post("/api/ask", json={"question": "ТВ3-117",
+                                  "session_id": first["session_id"],
+                                  "selected_option": "1"})
+    log = Path(store_path).with_name("web.log").read_text(encoding="utf-8")
+    assert "давление масла ТВ3-117" in log
+

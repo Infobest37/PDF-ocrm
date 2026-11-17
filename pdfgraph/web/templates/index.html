@@ -23,7 +23,11 @@
 
   <main class="col col-chat">
     <section class="panel chat-panel">
-      <h2 class="panel-title">Вопрос — ответ</h2>
+      <div class="chat-head">
+        <h2 class="panel-title">Вопрос — ответ</h2>
+        <!-- К-1: новый диалог — новая сессия уточнений и пустая лента. -->
+        <button id="new-dialog" class="new-dialog" type="button">Новый диалог</button>
+      </div>
       <div id="feed" class="feed" aria-live="polite"></div>
       <form id="ask-form" class="ask-form" autocomplete="off">
         <input id="ask-input" class="ask-input" name="question"

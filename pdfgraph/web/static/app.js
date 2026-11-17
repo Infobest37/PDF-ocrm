@@ -321,10 +321,12 @@ function renderQuestion(text) {
 
 const SESSION_KEY = "pdfgraph-last-conversation";
 
+/* К-1: вместе с лентой сохраняется session_id — после возврата из вьюера
+   выбор варианта уточнения попадает в ту же сессию. */
 function saveConversation(question, payload) {
   try {
     sessionStorage.setItem(SESSION_KEY,
-      JSON.stringify({ question, payload }));
+      JSON.stringify({ question, payload, session_id: sessionId }));
   } catch (error) { /* приватный режим — просто не восстанавливаем */ }
 }
 
@@ -368,6 +370,24 @@ form.addEventListener("submit", (event) => {
   ask();
 });
 
+/* К-1: «Новый диалог» — сброс сессии уточнений, ленты и просмотра.
+   Иначе выбор варианта нового вопроса уходил бы в старую сессию. */
+const newDialog = document.getElementById("new-dialog");
+if (newDialog) {
+  newDialog.addEventListener("click", () => {
+    sessionId = "";
+    feed.replaceChildren();
+    try {
+      sessionStorage.removeItem(SESSION_KEY);
+    } catch (error) { /* приватный режим — сохранять нечего */ }
+    viewer.replaceChildren();
+    viewer.hidden = true;
+    viewerHint.hidden = false;
+    input.value = "";
+    input.focus();
+  });
+}
+
 /* Ф2.2: «Назад к ответу» возвращает в чат с тем же вопросом —
    последняя переписка хранится в sessionStorage и восстанавливается
    при загрузке страницы (в т.ч. после history.back() из вьюера). */
@@ -375,7 +395,9 @@ form.addEventListener("submit", (event) => {
   try {
     const saved = sessionStorage.getItem(SESSION_KEY);
     if (!saved) return;
-    const { question, payload } = JSON.parse(saved);
+    const { question, payload, session_id: savedSession } = JSON.parse(saved);
+    /* К-1: session_id восстанавливается вместе с лентой. */
+    sessionId = savedSession || "";
     const message = renderQuestion(question);
     if (payload.status === "answer") renderAnswer(message, payload);
     else if (payload.status === "refusal")
