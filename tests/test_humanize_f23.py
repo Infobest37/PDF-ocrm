@@ -112,6 +112,49 @@ def test_select_sentences_no_match_falls_back():
     assert sentences == []
 
 
+def test_sentences_abbreviation_not_boundary():
+    """К-2: точка сокращения («сер.», «см.», «табл.», «поз.», «ГОСТ.»)
+    не завершает предложение; обычная точка режет как прежде."""
+    from pdfgraph.humanize import _sentences
+
+    text = ("Блок сбора БСПИ-4-2 сер. 2 работает. См. табл. 3 и рис. 7. "
+            "ГОСТ 2145-77 поз. 4 не режет фразу.")
+    sentences = [sentence for _position, sentence in _sentences(text)]
+    assert sentences == [
+        "Блок сбора БСПИ-4-2 сер. 2 работает.",
+        "См. табл. 3 и рис. 7.",
+        "ГОСТ 2145-77 поз. 4 не режет фразу.",
+    ]
+
+
+def test_sentences_numbering_not_boundary():
+    """К-2: нумерация в начале строки («2.», «2.1.1.», «а.») — не конец
+    предложения; число внутри строки («в таблице 4.») по-прежнему режет."""
+    from pdfgraph.humanize import _sentences
+
+    numbered = "2.1.1. Блок выполняет функции:\nа. первая;\nб. вторая."
+    assert [sentence for _position, sentence in _sentences(numbered)] == [
+        "2.1.1. Блок выполняет функции:\nа. первая;\nб. вторая.",
+    ]
+    inline = "Параметры указаны в таблице 4. Давление растёт."
+    assert [sentence for _position, sentence in _sentences(inline)] == [
+        "Параметры указаны в таблице 4.",
+        "Давление растёт.",
+    ]
+
+
+def test_sentences_chain_abbreviation_not_boundary():
+    """К-2: «т.д.», «т.п.», «т.е.» не рвутся посередине («…и т. / д.»);
+    конечная точка сокращения по-прежнему завершает предложение."""
+    from pdfgraph.humanize import _sentences
+
+    text = "Контролируются давление, температура, расход и т.д. Далее осмотр."
+    assert [sentence for _position, sentence in _sentences(text)] == [
+        "Контролируются давление, температура, расход и т.д.",
+        "Далее осмотр.",
+    ]
+
+
 def test_lead_paragraph_fallback(tmp_path):
     from pdfgraph.store import Store
 

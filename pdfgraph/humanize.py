@@ -182,11 +182,77 @@ def clean_page_lines(lines: list[str], header_lines: set[str],
     return cleaned
 
 
+#: Сокращения, после которых точка не завершает предложение (К-2).
+#: Порядок важен: «пп» проверяется раньше «п».
+_SENTENCE_ABBREVIATIONS = (
+    "сер", "рис", "поз", "разд", "табл", "напр", "гост", "ост", "стр",
+    "мм", "см", "ту", "им", "ред", "изм", "пп", "п",
+)
+#: Сокращение с точкой непосредственно перед проверяемой точкой.
+_SENTENCE_ABBREV_RE = re.compile(
+    r"(?<![A-Za-zА-Яа-яЁё])(?:"
+    + "|".join(_SENTENCE_ABBREVIATIONS) + r")$", re.IGNORECASE)
+#: Одиночное «т» перед точкой — внутренняя точка «т.д.», «т.п.», «т.е.».
+_SENTENCE_CHAIN_RE = re.compile(r"(?<![A-Za-zА-Яа-яЁё])т$", re.IGNORECASE)
+#: Продолжение многоточечного сокращения сразу после проверяемой точки.
+_SENTENCE_CHAIN_TAIL_RE = re.compile(r"[дпе][.]", re.IGNORECASE)
+#: Нумерация в начале строки: «2.», «2.1.1.», «а.».
+_SENTENCE_ENUM_RE = re.compile(r"[ \t]*(?:\d+(?:[.]\d+)*|[А-Яа-яЁёA-Za-z])")
+#: Окно перед точкой: сокращение и номер пункта короче; срез по всему
+#: тексту на каждую точку давал квадратичную стоимость (К-2).
+_SENTENCE_WINDOW = 32
+
+
+def _is_numbering(head: str, whole_start: bool) -> bool:
+    """``head`` заканчивается номером пункта, стоящим в начале строки.
+
+    ``whole_start`` — окно начинается с начала текста (тогда начало
+    строки — начало окна); иначе начало строки должно быть внутри окна.
+    """
+    cut = max(head.rfind("\n"), head.rfind("\r"))
+    if cut >= 0:
+        segment = head[cut + 1:]
+    elif whole_start:
+        segment = head
+    else:
+        return False
+    return bool(_SENTENCE_ENUM_RE.fullmatch(segment))
+
+
+def _sentence_break(text: str, dot: int) -> bool:
+    """Точка ``dot`` завершает предложение? (К-2)
+
+    Не завершает: точка сокращения («сер.», «рис.», «поз.», «п.», «пп.»,
+    «стр.», «разд.», «табл.», «мм.», «см.», «ТУ.», «ГОСТ.», «ОСТ.»,
+    «напр.», «им.», «ред.», «изм.»), внутренняя точка «т.д.», «т.п.»,
+    «т.е.» и точка нумерации в начале строки («2.», «2.1.1.», «а.»).
+    Нумерация — только в начале строки: число внутри строки («указано
+    в таблице 4. Далее…») по-прежнему завершает предложение.
+    """
+    start = max(0, dot - _SENTENCE_WINDOW - 1)
+    head = text[start:dot]
+    if _SENTENCE_ABBREV_RE.search(head):
+        return False
+    if _SENTENCE_CHAIN_RE.search(head) and _SENTENCE_CHAIN_TAIL_RE.match(
+            text, dot + 1):
+        return False
+    if _is_numbering(head, start == 0):
+        return False
+    return True
+
+
 def _sentences(text: str) -> list[tuple[int, str]]:
-    """Предложения с позициями в тексте (разделители . ! ?)."""
+    """Предложения с позициями в тексте (разделители . ! ?).
+
+    Границы — с учётом сокращений и нумерации (К-2,
+    ``_sentence_break``): «БСПИ-4-2 сер.2, проводит…» — одно предложение.
+    """
     result: list[tuple[int, str]] = []
     start = 0
     for match in re.finditer(r"[.!?]", text):
+        if text[match.start()] == "." and not _sentence_break(
+                text, match.start()):
+            continue
         sentence = text[start:match.end()].strip()
         if sentence:
             result.append((start, sentence))
@@ -657,10 +723,16 @@ def explain_display_items(store: Store, question: str, document: str,
             # Окно строится ВПЕРЁД от якоря: якорь — первое предложение
             # пункта, объект — в якоре, антецеденте или далее (≤ 4).
             if abs(nearest - anchor) <= MAX_EXPLAIN_SENTENCES - 1:
+                # Пункт кончается на предложении, где назван объект (К-2):
+                # следующие предложения описывают уже не объект вопроса
+                # («Подключение датчиков…» после «ЗБН-1-3 сер.3.»).
+                stop = min(anchor + MAX_EXPLAIN_SENTENCES, block_end + 1)
+                for k in range(anchor, stop):
+                    if flags[k][2]:
+                        stop = k + 1
+                        break
                 window = [sentences[k][1].strip()
-                          for k in range(anchor,
-                                         min(anchor + MAX_EXPLAIN_SENTENCES,
-                                             block_end + 1))]
+                          for k in range(anchor, stop)]
                 candidate = re.sub(r"\s{2,}", " ", " ".join(window)).strip()
                 if len(candidate) > MAX_EXPLAIN_CHARS:
                     candidate = (candidate[:MAX_EXPLAIN_CHARS - 1]
