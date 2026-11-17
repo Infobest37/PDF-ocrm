@@ -842,7 +842,7 @@ def explain_display(store: Store, answer) -> dict | None:
               f"лист {fragment.page}")
     if mark:
         source += f" (по книге стр. {mark})"
-    return {
+    display = {
         "items": items,
         "note": note,
         "source": source,
@@ -851,6 +851,40 @@ def explain_display(store: Store, answer) -> dict | None:
         "quote": quote,
         "page_mark": mark,
     }
+    # К-3: числа, единицы и обозначения пунктов сверяются с дословным
+    # доказательством (Claim.text, цитата, текст листа); пункт с
+    # неподтверждённым элементом не показывается, причина — в лог.
+    return _verified_display(store, answer, display, page_text)
+
+
+def _verified_display(store: Store, answer, display: dict,
+                      page_text: str) -> dict | None:
+    """К-3: показ после сверки чисел и обозначений с доказательством.
+
+    Пул листа — показываемый лист и листы доказательств всех пунктов
+    ответа: человеческий абзац строится по листу своего пункта, а показ
+    объяснительного вопроса может стоять на другом фрагменте.
+    """
+    from pdfgraph.verify import verify_display
+
+    sheets = [page_text or ""]
+    seen: set[tuple[str, int]] = set()
+    for claim in answer.claims:
+        for index in getattr(claim, "evidence", None) or []:
+            if not 0 <= index < len(answer.fragments):
+                continue
+            fragment = answer.fragments[index]
+            key = (str(fragment.document), int(fragment.page))
+            if key in seen:
+                continue
+            seen.add(key)
+            sheets.append(store.page_text(fragment.document, fragment.page))
+    paragraph = ((getattr(answer.claims[0], "answer_text", "") or "")
+                 if answer.claims else "")
+    filtered, _checks = verify_display(paragraph, display, answer.claims,
+                                       "\n".join(sheet for sheet in sheets
+                                                 if sheet))
+    return filtered
 
 
 def value_display(store: Store, answer) -> dict | None:
@@ -879,7 +913,7 @@ def value_display(store: Store, answer) -> dict | None:
               f"лист {fragment.page}")
     if mark:
         source += f" (по книге стр. {mark})"
-    return {
+    display = {
         "items": items,
         "source": source,
         "source_url": f"/doc/{url_quote(fragment.document)}"
@@ -887,6 +921,10 @@ def value_display(store: Store, answer) -> dict | None:
         "quote": answer.claims[0].text if answer.claims else "",
         "page_mark": mark,
     }
+    # К-3: числа, единицы и обозначения пунктов сверяются с дословным
+    # доказательством (Claim.text, цитата, текст листа); пункт с
+    # неподтверждённым элементом не показывается, причина — в лог.
+    return _verified_display(store, answer, display, page_text)
 
 
 def lead_paragraph(store: Store, question: str,
