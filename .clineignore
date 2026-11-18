@@ -33,6 +33,8 @@ graph.db*
 PROGRESS.md
 docs/HISTORY.md
 docs/AUDIT_FOR_PLANNER.md
+docs/plans/
+docs/superpowers/
 data/
 dist/
 reports/
