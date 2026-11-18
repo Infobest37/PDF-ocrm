@@ -35,6 +35,23 @@
   ``refusal_false_on_found`` (Ф1.3б.1);
 - ``latency_median_ms`` — медиана (build_answer + verify) по
   ready-вопросам; старт процесса и открытие БД не входят.
+
+Необязательные поля записи (К-4г; старые записи не ломаются):
+- ``acceptable`` — список пар ``{doc, "pages.page"}``: допустимые листы
+  ответа; попадание (``hit_at_5``, ``doc_hit_at_5``,
+  ``hit_at_5_with_neighbors``) — любой допустимый лист в топ-5. Для
+  новых записей ``expected_doc``/``expected_pages`` выводятся из
+  ``acceptable``; у старых остаются как были;
+- ``key_facts`` — дословные значения, подтверждённые на листе
+  (справочное поле, в метрики Фазы 0 не входит);
+- ``expected_behavior`` — ``answer`` | ``partial`` | ``clarify`` |
+  ``refuse``; запись с ``clarify`` не попадает ни в ``hit_at_5``, ни в
+  refusal-метрики (уточнение — не отказ);
+- ``verified_by``, ``verified_at``, ``source_note`` — кто, когда и на
+  основании чего подтвердил ожидание.
+
+Статус ``superseded`` (К-4г): запись остаётся в наборе и печатается
+отдельным блоком, но в метрики не входит; требует ``source_note``.
 """
 
 from __future__ import annotations
@@ -68,18 +85,38 @@ except ModuleNotFoundError:  # запуск как скрипт вне pytest
     from pdfgraph.verify import CitationCheck, all_verified, verify_citations
 
 MODES: tuple[str, ...] = ("explain", "fault", "procedure")
-STATUSES: tuple[str, ...] = ("todo", "ready")
+STATUSES: tuple[str, ...] = ("todo", "ready", "superseded")
+#: Ожидаемое поведение записи (К-4г); пустая строка — старый набор.
+BEHAVIORS: tuple[str, ...] = ("answer", "partial", "clarify", "refuse")
 REQUIRED_FIELDS: tuple[str, ...] = (
     "id", "mode", "status", "question", "aircraft_type", "ata",
     "expected_doc", "expected_pages", "notes",
+)
+#: Необязательные поля (К-4г): старые записи читаются без них.
+OPTIONAL_FIELDS: tuple[str, ...] = (
+    "acceptable", "key_facts", "expected_behavior",
+    "verified_by", "verified_at", "source_note",
 )
 #: Холостой прогрев-запрос перед замером; в метрики не попадает.
 WARMUP_QUESTION = "несущий винт"
 
 
 @dataclass(frozen=True)
+class AcceptableRef:
+    """Допустимая пара (документ, лист) из поля ``acceptable`` (К-4г)."""
+
+    doc: str
+    page: int
+
+
+@dataclass(frozen=True)
 class GoldenQuestion:
-    """Одна запись золотого набора; все поля обязательны при загрузке."""
+    """Одна запись золотого набора: обязательные поля + необязательные.
+
+    Необязательные поля (К-4г) имеют умолчания, поэтому старые записи
+    конструируются и читаются без изменений; ``superseded``-записи
+    загружаются, но в метрики не входят.
+    """
 
     id: str
     mode: str
@@ -90,30 +127,82 @@ class GoldenQuestion:
     expected_doc: str
     expected_pages: tuple[int, ...]
     notes: str
+    acceptable: tuple[AcceptableRef, ...] = ()
+    key_facts: tuple[str, ...] = ()
+    expected_behavior: str = ""
+    verified_by: str = ""
+    verified_at: str = ""
+    source_note: str = ""
 
     @property
     def in_metrics(self) -> bool:
-        """todo-вопросы не считаются в метриках (карточка 0.1)."""
+        """todo и superseded не считаются в метриках (0.1 + К-4г)."""
         return self.status == "ready"
 
     @property
+    def is_superseded(self) -> bool:
+        """Запись заменена другой и считается только справочно (К-4г)."""
+        return self.status == "superseded"
+
+    @property
+    def answer_refs(self) -> tuple[AcceptableRef, ...]:
+        """Допустимые пары (документ, лист): ``acceptable``, иначе старые поля.
+
+        Для старых записей ``acceptable`` пуст — пары строятся из
+        ``expected_doc``/``expected_pages``, поведение метрик не меняется.
+        """
+        if self.acceptable:
+            return self.acceptable
+        if self.expected_doc and self.expected_pages:
+            return tuple(AcceptableRef(doc=self.expected_doc, page=page)
+                         for page in self.expected_pages)
+        return ()
+
+    @property
     def expect_answer(self) -> bool:
-        """Готовый вопрос с известными листами: должен получить ответ."""
-        return self.status == "ready" and bool(self.expected_pages)
+        """Должен получить ответ: answer/partial либо старые листы."""
+        if not self.in_metrics:
+            return False
+        if self.expected_behavior:
+            return self.expected_behavior in ("answer", "partial")
+        return bool(self.expected_pages) or bool(self.acceptable)
 
     @property
     def expect_refusal(self) -> bool:
-        """Готовый вопрос вне корпуса (пустые ожидания): должен отказать."""
-        return self.status == "ready" and not self.expected_pages
+        """Должен отказать: refuse либо старые пустые ожидания."""
+        if not self.in_metrics:
+            return False
+        if self.expected_behavior:
+            return self.expected_behavior == "refuse"
+        return not self.expected_pages and not self.acceptable
+
+
+def _refs_from_item(item: dict) -> tuple[AcceptableRef, ...]:
+    """Собрать ``acceptable`` записи в кортеж пар (К-4г)."""
+    return tuple(AcceptableRef(doc=ref["doc"], page=ref["pages.page"])
+                 for ref in item.get("acceptable", ()))
+
+
+def _derive_expectations(refs: tuple[AcceptableRef, ...]
+                         ) -> tuple[str, tuple[int, ...]]:
+    """Вывести ``expected_doc``/``expected_pages`` из ``acceptable``.
+
+    Один документ — он же ``expected_doc``; разные документы — пустая
+    строка (ожидание задано парами, печать возьмёт ``acceptable``).
+    """
+    docs = {ref.doc for ref in refs}
+    pages = tuple(sorted({ref.page for ref in refs}))
+    return (docs.pop() if len(docs) == 1 else ""), pages
 
 
 def load_questions(path: str | Path = DEFAULT_QUESTIONS_PATH
                    ) -> list[GoldenQuestion]:
     """Прочитать набор и проверить схему: поля, статусы, дубли id.
 
-    Готовому вопросу нужны ожидания: непустой ``expected_pages``
-    (обычный вопрос) либо пустые ``expected_pages`` + пустой
-    ``expected_doc`` (вне корпуса — «должен отказать»).
+    Готовому вопросу нужны ожидания: непустой ``expected_pages``,
+    непустой ``acceptable`` (К-4г) либо пустые ожидания без поведения
+    answer/partial (вне корпуса — «должен отказать»). У новых записей
+    ``expected_doc``/``expected_pages`` выводятся из ``acceptable``.
     """
     src = Path(path)
     if not src.is_file():
@@ -128,12 +217,22 @@ def load_questions(path: str | Path = DEFAULT_QUESTIONS_PATH
     for index, item in enumerate(items, start=1):
         _validate_item(src, index, item, seen)
         seen[item["id"]] = index
+        acceptable = _refs_from_item(item)
+        expected_doc = item["expected_doc"]
+        expected_pages = tuple(item["expected_pages"])
+        if acceptable and not expected_pages:
+            expected_doc, expected_pages = _derive_expectations(acceptable)
         questions.append(GoldenQuestion(
             id=item["id"], mode=item["mode"], status=item["status"],
             question=item["question"], aircraft_type=item["aircraft_type"],
-            ata=item["ata"], expected_doc=item["expected_doc"],
-            expected_pages=tuple(item["expected_pages"]),
-            notes=item["notes"]))
+            ata=item["ata"], expected_doc=expected_doc,
+            expected_pages=expected_pages, notes=item["notes"],
+            acceptable=acceptable,
+            key_facts=tuple(item.get("key_facts", ())),
+            expected_behavior=item.get("expected_behavior", ""),
+            verified_by=item.get("verified_by", ""),
+            verified_at=item.get("verified_at", ""),
+            source_note=item.get("source_note", "")))
     return questions
 
 
@@ -146,7 +245,7 @@ def _validate_item(src: Path, index: int, item: object,
     if missing:
         raise ValueError(f"{src}: запись #{index}: нет обязательных полей: "
                          f"{', '.join(missing)}")
-    unknown = [f for f in item if f not in REQUIRED_FIELDS]
+    unknown = [f for f in item if f not in REQUIRED_FIELDS + OPTIONAL_FIELDS]
     if unknown:
         raise ValueError(f"{src}: запись #{index}: неожиданные поля: "
                          f"{', '.join(unknown)}")
@@ -176,10 +275,57 @@ def _validate_item(src: Path, index: int, item: object,
             isinstance(p, bool) or not isinstance(p, int) for p in pages):
         raise ValueError(f"{src}: запись #{index} (id {qid!r}): "
                          "expected_pages — список целых листов")
-    if item["status"] == "ready" and not pages and item["expected_doc"]:
+    if item["status"] == "ready" and not pages and item["expected_doc"] \
+            and not item.get("acceptable"):
         raise ValueError(f"{src}: запись #{index} (id {qid!r}): ready без "
                          "expected_pages — это внекорпусный вопрос; тогда "
                          "и expected_doc должен быть пустым")
+    _validate_optional(src, index, qid, item)
+
+
+def _validate_optional(src: Path, index: int, qid: str, item: dict) -> None:
+    """Проверить необязательные поля записи (К-4г).
+
+    ``acceptable`` — список пар ``{doc, "pages.page"}``; ``key_facts`` —
+    список непустых строк; ``expected_behavior`` — из :data:`BEHAVIORS`;
+    ``superseded`` обязана объяснить замену в ``source_note``.
+    """
+    where = f"{src}: запись #{index} (id {qid!r})"
+    refs = item.get("acceptable")
+    if refs is not None:
+        if not isinstance(refs, list):
+            raise ValueError(f"{where}: acceptable — список пар "
+                             "{doc, \"pages.page\"}")
+        for ref in refs:
+            if not isinstance(ref, dict):
+                raise ValueError(f"{where}: acceptable — элемент не таблица")
+            keys = set(ref) - {"doc", "pages.page"}
+            if keys or "doc" not in ref or "pages.page" not in ref:
+                raise ValueError(f"{where}: acceptable — у пары лишние/"
+                                 f"недостающие ключи: {sorted(keys)}")
+            if not isinstance(ref["doc"], str) or not ref["doc"].strip():
+                raise ValueError(f"{where}: acceptable.doc — непустая строка")
+            page = ref["pages.page"]
+            if isinstance(page, bool) or not isinstance(page, int) or page < 0:
+                raise ValueError(f"{where}: acceptable.\"pages.page\" — "
+                                 "целый лист")
+    facts = item.get("key_facts", [])
+    if not isinstance(facts, list) or any(
+            not isinstance(fact, str) or not fact.strip() for fact in facts):
+        raise ValueError(f"{where}: key_facts — список непустых строк")
+    behavior = item.get("expected_behavior", "")
+    if not isinstance(behavior, str):
+        raise ValueError(f"{where}: expected_behavior — строка")
+    if behavior and behavior not in BEHAVIORS:
+        raise ValueError(f"{where}: expected_behavior={behavior!r}, "
+                         f"ожидался один из {BEHAVIORS}")
+    for field in ("verified_by", "verified_at", "source_note"):
+        if field in item and not isinstance(item[field], str):
+            raise ValueError(f"{where}: поле {field!r} — строка")
+    if item["status"] == "superseded" and \
+            not item.get("source_note", "").strip():
+        raise ValueError(f"{where}: superseded без source_note — "
+                         "не объяснена замена")
 
 
 def copy_store(source: str | Path, target: str | Path) -> None:
@@ -252,9 +398,11 @@ def _row_for(question: GoldenQuestion, answer: Answer,
 
     Нумерация листов — индексация графа (столбец pages.page): та же,
     какую печатает CLI ``ask`` и записывают в ``docs/tests_manual.md``.
-    ``hit`` — только для готовых вопросов с ожидаемыми листами: хотя
-    бы один ожидаемый лист с точным именем документа в топ-5. Для
-    todo — ``None`` (в метриках не участвуют).
+    ``hit`` — только для готовых вопросов с ожиданиями: хотя бы одна
+    допустимая пара (документ, лист) из ``acceptable`` в топ-5 (К-4г:
+    пар может быть несколько и в разных документах); у старых записей
+    пары строятся из ``expected_doc``/``expected_pages``. Для todo и
+    superseded — ``None`` (в метриках не участвуют).
     """
     top5 = [
         {"document": fragment.document, "page": fragment.page,
@@ -267,29 +415,35 @@ def _row_for(question: GoldenQuestion, answer: Answer,
         for check in checks
     ]
     refusal = bool(answer.refusal)
+    refs = question.answer_refs
     hit = None
-    if question.expect_answer:
-        hit = any(fragment.document == question.expected_doc
-                  and fragment.page in question.expected_pages
-                  for fragment in answer.fragments[:5])
     doc_hit = None
     if question.expect_answer:
-        doc_hit = any(fragment.document == question.expected_doc
-                      for fragment in answer.fragments[:5])
+        hit = any(fragment.document == ref.doc and fragment.page == ref.page
+                  for fragment in answer.fragments[:5] for ref in refs)
+        doc_hit = any(fragment.document == ref.doc
+                      for fragment in answer.fragments[:5] for ref in refs)
     # Ф1.7: окно соседних листов — отдельная метрика, hit_at_5 не меняет:
-    # попадание — любой ожидаемый лист в топ-5 ИЛИ среди соседей ответа.
+    # попадание — любая допустимая пара в топ-5 ИЛИ среди соседей ответа.
     hit_neighbors = None
     if question.expect_answer:
         hit_neighbors = hit or any(
-            item.get("document") == question.expected_doc
-            and item.get("page") in question.expected_pages
-            for item in (getattr(answer, "neighbors", None) or []))
+            item.get("document") == ref.doc and item.get("page") == ref.page
+            for item in (getattr(answer, "neighbors", None) or [])
+            for ref in refs)
     return {
         "id": question.id, "mode": question.mode,
         "status": question.status, "question": question.question,
         "aircraft_type": question.aircraft_type, "ata": question.ata,
         "expected_doc": question.expected_doc,
         "expected_pages": list(question.expected_pages),
+        "acceptable": [{"doc": ref.doc, "pages.page": ref.page}
+                       for ref in question.acceptable],
+        "key_facts": list(question.key_facts),
+        "expected_behavior": question.expected_behavior,
+        "verified_by": question.verified_by,
+        "verified_at": question.verified_at,
+        "source_note": question.source_note,
         "notes": question.notes,
         "refusal": refusal,
         "refusal_reason": answer.reason if refusal else "",
@@ -309,11 +463,26 @@ def _ratio(numerator: int, denominator: int) -> float | None:
     return numerator / denominator if denominator else None
 
 
+def _row_behavior(row: dict) -> str:
+    """Ожидаемое поведение строки (К-4г).
+
+    У старых записей поля нет — поведение выводится по наличию листов,
+    поэтому refusal-метрики считаются как раньше. ``partial`` без
+    подтверждённого листа не попадает ни в answerable, ни в отказ.
+    """
+    behavior = row.get("expected_behavior") or ""
+    if behavior:
+        return behavior
+    return "answer" if row["expected_pages"] else "refuse"
+
+
 def _bucket_metrics(subset: list[dict]) -> dict[str, dict]:
     """Метрики по одной группе (mode или весь набор) со счётчиками n."""
     ready = [row for row in subset if row["status"] == "ready"]
-    answerable = [row for row in ready if row["expected_pages"]]
-    out_of_corpus = [row for row in ready if not row["expected_pages"]]
+    answerable = [row for row in ready
+                  if _row_behavior(row) in ("answer", "partial")
+                  and row["expected_pages"]]
+    out_of_corpus = [row for row in ready if _row_behavior(row) == "refuse"]
     # Деление отказа (Ф1.3б.1, как на полигоне gates_polygon_f13b.py):
     # «найденные» — правильный лист в топ-5, «промахи» — его не было.
     found = [row for row in answerable if row["hit"]]
@@ -397,22 +566,29 @@ def render_table(rows: list[dict], metrics: dict[str, dict]) -> str:
     ready_n = sum(1 for row in rows if row["status"] == "ready")
     lines = [f"Золотой прогон: всего {len(rows)} "
              f"(ready {ready_n}, todo {len(rows) - ready_n})", ""]
-    lines.append(f"{'id':<5} {'mode':<8} {'ст':<6} {'вопрос':<36} "
+    lines.append(f"{'id':<5} {'mode':<8} {'ст':<10} {'вопрос':<36} "
                  f"{'ожидания (документ: листы)':<42} {'hit':<4} "
                  f"{'цит':<5} {'лат,мс':>8}")
     for row in rows:
+        behavior = _row_behavior(row)
         if row["status"] == "todo":
             expectations = "— (todo)"
+        elif row["status"] == "superseded":
+            expectations = "— (superseded)"
         elif row["expected_pages"]:
-            expectations = (f"{_clip(row['expected_doc'], 30)}: "
+            expectations = (f"{_clip(row['expected_doc'] or 'acceptable', 30)}: "
                             f"{_pages_str(row['expected_pages'])}")
+        elif behavior == "clarify":
+            expectations = "уточнение (без листа)"
+        elif behavior == "partial":
+            expectations = "частичный (лист не задан)"
         else:
             expectations = "вне корпуса"
         hit = {None: "—", True: "да", False: "нет"}[row["hit"]]
         ok = sum(1 for item in row["citations"] if item["ok"])
         cited = f"{ok}/{len(row['citations'])}"
         lines.append(
-            f"{row['id']:<5} {row['mode']:<8} {row['status']:<6} "
+            f"{row['id']:<5} {row['mode']:<8} {row['status']:<10} "
             f"{_clip(row['question'], 36):<36} {expectations:<42} "
             f"{hit:<4} {cited:<5} {row['latency_ms']:>8.1f}")
     lines += ["", "Метрики: значение (n); n/a — пустой знаменатель, "
@@ -442,19 +618,32 @@ def render_table(rows: list[dict], metrics: dict[str, dict]) -> str:
         for row in todos:
             lines.append(f"  {row['id']}  {row['mode']:<8} "
                          f"{_clip(row['question'], 70)}")
+    superseded = [row for row in rows if row["status"] == "superseded"]
+    if superseded:
+        lines += ["", f"superseded ({len(superseded)} шт.) — заменены "
+                      "другой записью, в метриках не считаются:"]
+        for row in superseded:
+            lines.append(f"  {row['id']}  {row['mode']:<8} "
+                         f"{_clip(row['question'], 50)}  ← "
+                         f"{row.get('source_note', '')}")
     return "\n".join(lines)
 
 
 def _counts(rows: list[dict]) -> dict[str, int]:
-    """Короткая сводка по набору для отчёта."""
+    """Короткая сводка по набору для отчёта (К-4г: поведение и замены)."""
     ready = [row for row in rows if row["status"] == "ready"]
-    answerable = sum(1 for row in ready if row["expected_pages"])
+    behaviors = [_row_behavior(row) for row in ready]
     return {
         "total": len(rows),
         "ready": len(ready),
-        "todo": len(rows) - len(ready),
-        "expect_answer": answerable,
-        "expect_refusal": len(ready) - answerable,
+        "todo": sum(1 for row in rows if row["status"] == "todo"),
+        "superseded": sum(1 for row in rows if row["status"] == "superseded"),
+        "expect_answer": behaviors.count("answer") + behaviors.count("partial"),
+        "expect_refusal": behaviors.count("refuse"),
+        "clarify": behaviors.count("clarify"),
+        "partial_without_refs": sum(
+            1 for row in ready
+            if _row_behavior(row) == "partial" and not row["expected_pages"]),
     }
 
 
@@ -474,6 +663,10 @@ def save_report(report_path: str | Path, rows: list[dict],
         "questions": rows,
         "todo": [{"id": row["id"], "question": row["question"]}
                  for row in rows if row["status"] == "todo"],
+        # К-4г: заменённые записи — отдельным блоком, в метрики не входят.
+        "superseded": [{"id": row["id"], "question": row["question"],
+                        "source_note": row.get("source_note", "")}
+                       for row in rows if row["status"] == "superseded"],
     }
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, ensure_ascii=False, indent=2)
@@ -483,9 +676,10 @@ def save_report(report_path: str | Path, rows: list[dict],
 def main(argv: list[str] | None = None) -> int:
     """Ручной запуск: ``python tests/golden/metrics.py [путь_к_БД]``.
 
-    Копия БД в темп-каталоге, холостой прогрев, 34 вопроса, таблица
-    с метриками и отчёт ``reports/golden_run.json``. Код 0 — прогон
-    завершён; сами метрики могут быть низкими — это их дело показывать.
+    Копия БД в темп-каталоге, холостой прогрев, весь набор вопросов,
+    таблица с метриками и отчёт ``reports/golden_run.json``. Код 0 —
+    прогон завершён; сами метрики могут быть низкими — это их дело
+    показывать.
     """
     argv = list(sys.argv[1:] if argv is None else argv)
     source = Path(argv[0]) if argv else DEFAULT_STORE_PATH

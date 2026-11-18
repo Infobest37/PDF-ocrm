@@ -4,12 +4,12 @@
 - копирует ``graph.db`` в темп-каталог (рабочая БД не открывается —
   правка 4 владельца);
 - выполняет один холостой прогрев-запрос вне учёта (правка 3);
-- прогоняет 48 вопросов ``tests/golden/questions.toml`` через цепочку CLI
+- прогоняет 70 вопросов ``tests/golden/questions.toml`` через цепочку CLI
   ``ask`` (``build_answer`` + ``verify_citations``) на копии;
 - печатает человекочитаемую таблицу (видна с ``pytest -s`` либо
   отдельным запуском ``venv\\Scripts\\python.exe tests\\golden\\metrics.py``)
   и пишет ``reports/golden_run.json``;
-- проверяет только структуру: 48 строк, отчёт записан, у метрик n,
+- проверяет только структуру: 70 строк, отчёт записан, у метрик n,
   счётчики графа на копии не изменились. Порогов нет — низкая метрика
   показывается, но не валит сборку; блокирующие пороги появятся в
   Фазе 1.
@@ -44,15 +44,16 @@ PLANNED_METRICS = (
     "refusal_on_miss", "latency_median_ms",
 )
 
-#: Полный размер золотого набора (карточка Ф1.0 + Ф1.18: добавлены
-#: живые вопросы владельца e33–e35, все mode=explain; 42 корпусных +
-#: 6 внекорпусных).
-EXPECTED_TOTAL = 48
+#: Полный размер золотого набора (карточка Ф1.0 + Ф1.18 + К-4г: живые
+#: вопросы владельца v05–v12 и ловушки t01–t14; из 70 записей 2 —
+#: superseded (e04, e05), 11 — todo, в метриках считаются 57).
+EXPECTED_TOTAL = 70
 
-#: Распределение записей golden-набора по mode (карточка Ф1.0 + Ф1.18;
-#: «incl. 6 refusal» — внекорпусные по всем режимам суммарно).
+#: Распределение записей golden-набора по mode (карточка Ф1.0 + Ф1.18 +
+#: К-4г: 31 explain | 13 fault | 26 procedure; superseded и todo входят
+#: в общий счёт).
 EXPECTED_PER_MODE: dict[str, int] = {
-    "explain": 19, "fault": 11, "procedure": 18,
+    "explain": 31, "fault": 13, "procedure": 26,
 }
 
 
@@ -118,15 +119,28 @@ def test_loader_full_set(metrics):
     for mode, count in EXPECTED_PER_MODE.items():
         assert modes.count(mode) == count
     ready = [item for item in questions if item.in_metrics]
-    todo = [item for item in questions if not item.in_metrics]
-    assert ready and todo
+    # К-4г: вне метрик — todo-заглушки и superseded-записи.
+    outside = [item for item in questions if not item.in_metrics]
+    assert ready and outside
+    assert any(item.status == "todo" for item in outside)
+    assert any(item.is_superseded for item in outside)
     ids = [item.id for item in questions]
     assert len(set(ids)) == len(ids)
     for item in ready:
         if item.expect_answer:
-            assert item.expected_doc
+            # К-4г: ожидание задаётся документом либо парами acceptable;
+            # у partial без подтверждённого листа ожиданий нет.
+            refs = item.answer_refs
+            if not refs:
+                assert item.expected_behavior == "partial"
+                continue
+            assert item.expected_pages
+            # Пустой expected_doc допустим, когда acceptable охватывает
+            # несколько документов — тогда ожидание задано только парами.
+            assert item.expected_doc or len({ref.doc for ref in refs}) > 1
         else:
-            assert not item.expected_doc  # внекорпусный, «должен отказать»
+            # Не ждём ответа: вне корпуса (refuse) или clarify.
+            assert not item.expected_pages and not item.acceptable
 
 
 def test_loader_duplicate_id(tmp_path, metrics):
@@ -158,16 +172,19 @@ def test_loader_bad_mode(tmp_path, metrics):
 def _refusal_row(qid: str, mode: str, refusal: bool,
                  expected_pages: list[int], latency_ms: float = 90.0,
                  ok_citations: int = 0, total_citations: int = 0,
-                 hit: bool | None = None) -> dict:
+                 hit: bool | None = None, status: str = "ready",
+                 behavior: str = "") -> dict:
     """Синтетическая строка прогона с полями, нужными compute_metrics.
 
     correct_refusal/wrong_refusal заполняются как в real-прогоне
     (metrics.py: refus — if expect_refusal, wrong_refusal — if expect_answer).
+    ``status``/``behavior`` (К-4г) позволяют проверить исключение
+    superseded- и clarify-строк из метрик.
     """
     refus_known = not expected_pages
     answer_known = bool(expected_pages)
     return {
-        "id": qid, "mode": mode, "status": "ready",
+        "id": qid, "mode": mode, "status": status,
         "question": f"вопрос {qid}", "aircraft_type": "Ми-8МТВ",
         "ata": "", "expected_doc": "" if refus_known else f"{qid}.pdf",
         "expected_pages": expected_pages, "notes": "",
@@ -181,6 +198,7 @@ def _refusal_row(qid: str, mode: str, refusal: bool,
         "hit": hit,
         "correct_refusal": refusal if refus_known else None,
         "wrong_refusal": refusal if answer_known else None,
+        "expected_behavior": behavior,
     }
 
 
@@ -289,7 +307,16 @@ def test_golden_run(store_copy, metrics):
         payload = json.load(handle)
     assert payload["counts"]["total"] == EXPECTED_TOTAL
     assert payload["todo"] == [{"id": row.id, "question": row.question}
-                               for row in questions if not row.in_metrics]
+                               for row in questions if row.status == "todo"]
+    assert payload["superseded"] == [
+        {"id": row.id, "question": row.question, "source_note": row.source_note}
+        for row in questions if row.is_superseded]
+    assert [item["id"] for item in payload["superseded"]] == ["e04", "e05"]
+    assert payload["counts"]["superseded"] == 2
+    assert payload["counts"]["ready"] == sum(1 for row in questions
+                                             if row.in_metrics)
+    assert payload["counts"]["clarify"] > 0
+    assert payload["counts"]["partial_without_refs"] > 0
     assert payload["counts"]["expect_answer"] > 0
     assert payload["counts"]["expect_refusal"] > 0
     for group_name in (*metrics.MODES, "summary"):
@@ -298,3 +325,83 @@ def test_golden_run(store_copy, metrics):
             entry = block[metric_name]
             assert (entry["value"] is None) == (entry["n"] == 0), \
                 f"{group_name}/{metric_name}: value/n рассинхронизация"
+
+
+# ==== К-4г: superseded, clarify и acceptable ==============================
+def test_loader_superseded_requires_source_note(tmp_path, metrics):
+    """superseded без source_note — ValueError: замена не объяснена."""
+    body = _entry("q1") + _entry("q2", status="superseded")
+    with pytest.raises(ValueError, match="superseded без source_note"):
+        metrics.load_questions(_write_questions(tmp_path, body))
+
+
+def test_loader_superseded_loaded_but_not_measured(tmp_path, metrics):
+    """superseded загружается, но не в метриках и не ждёт ни ответа, ни отказа."""
+    body = _entry("q1", status="ready", expected_doc="РЭ1", pages="[38]") + \
+        _entry("q2", status="superseded") + \
+        '\nsource_note = "заменён q1"\n'
+    questions = metrics.load_questions(_write_questions(tmp_path, body))
+    old = questions[1]
+    assert old.status == "superseded" and old.is_superseded
+    assert old.in_metrics is False
+    assert old.expect_answer is False and old.expect_refusal is False
+
+
+def test_superseded_rows_excluded_from_metrics(metrics):
+    """Строка superseded не попадает в знаменатель hit_at_5 и refusal-метрик."""
+    rows = [
+        _refusal_row("now", "explain", refusal=False, expected_pages=[30],
+                     total_citations=2, hit=True),
+        _refusal_row("old", "explain", refusal=False, expected_pages=[9],
+                     hit=False, status="superseded", behavior="answer"),
+        _refusal_row("old_ooc", "explain", refusal=False, expected_pages=[],
+                     status="superseded", behavior="refuse"),
+    ]
+    summary = metrics.compute_metrics(rows)["summary"]
+    assert summary["hit_at_5"] == {"value": 1.0, "n": 1}
+    assert summary["refusal_recall"] == {"value": None, "n": 0}
+    assert summary["refusal_false"] == {"value": 0.0, "n": 1}
+
+
+def test_clarify_rows_excluded_from_hit_and_refusal(metrics):
+    """clarify не входит ни в hit_at_5, ни в refusal-метрики (К-4г)."""
+    rows = [
+        _refusal_row("ans", "fault", refusal=False, expected_pages=[11],
+                     total_citations=1, hit=True),
+        _refusal_row("clar", "fault", refusal=True, expected_pages=[],
+                     behavior="clarify"),
+    ]
+    summary = metrics.compute_metrics(rows)["summary"]
+    assert summary["hit_at_5"] == {"value": 1.0, "n": 1}
+    assert summary["refusal_recall"] == {"value": None, "n": 0}
+    assert summary["refusal_false"] == {"value": 0.0, "n": 1}
+
+
+def test_partial_without_refs_not_in_hit_denominator(metrics):
+    """partial без подтверждённого листа не считается ни ответом, ни отказом."""
+    rows = [
+        _refusal_row("part", "procedure", refusal=True, expected_pages=[],
+                     behavior="partial"),
+        _refusal_row("ans", "procedure", refusal=False, expected_pages=[12],
+                     total_citations=1, hit=True),
+    ]
+    summary = metrics.compute_metrics(rows)["summary"]
+    assert summary["hit_at_5"] == {"value": 1.0, "n": 1}
+    assert summary["refusal_recall"] == {"value": None, "n": 0}
+
+
+def test_loader_derives_expectations_from_acceptable(tmp_path, metrics):
+    """acceptable задаёт ожидания: пары (doc, лист) и ожидание ответа (К-4г)."""
+    body = _entry("q1", status="ready") + (
+        '\nacceptable = [\n'
+        '  { doc = "РЭ1.pdf", "pages.page" = 38 },\n'
+        '  { doc = "РЭ1.pdf", "pages.page" = 40 },\n'
+        ']\n'
+        'expected_behavior = "answer"\n')
+    questions = metrics.load_questions(_write_questions(tmp_path, body))
+    item = questions[0]
+    assert item.expected_doc == "РЭ1.pdf"
+    assert item.expected_pages == (38, 40)
+    assert item.expect_answer is True
+    assert [(ref.doc, ref.page) for ref in item.answer_refs] == \
+        [("РЭ1.pdf", 38), ("РЭ1.pdf", 40)]
