@@ -218,3 +218,38 @@ def test_weights_with_terms_channel(monkeypatch, store, terms_file):
     captured = _capture_weights(monkeypatch)
     _run_fuse(store, Q_MB)
     assert captured["weights"] == [1.0, 1.0, 0.7]
+
+
+def test_weights_norms_and_terms_both(monkeypatch, store, terms_file):
+    """К-6: нормы 2.0 и алиасы 0.7 независимы друг от друга.
+
+    Прежняя запись веса в ``ranking_weights[-1]`` попадала в слот алиасов
+    и затирала вес норм: канал норм шёл с 1.0 вместо ``NORMS_WEIGHT``.
+    """
+    from pdfgraph.norms import NORMS_WEIGHT
+    from pdfgraph.terms import TERMS_WEIGHT
+
+    monkeypatch.setenv("PDFGRAPH_NORMS", "1")
+    monkeypatch.setenv("PDFGRAPH_TERMS", "1")
+    captured = _capture_weights(monkeypatch)
+    _run_fuse(store, Q_MB)
+    assert captured["weights"] == [1.0, 1.0, NORMS_WEIGHT, TERMS_WEIGHT]
+
+
+def test_weights_norms_and_terms_with_chunk_channel(monkeypatch, store,
+                                                    terms_file):
+    """К-6: перед нормами и алиасами стоит канал чанков — веса не съезжают.
+
+    Слоты: [лексика, вектор, чанки, нормы, алиасы]. Прежний код писал вес
+    в ``ranking_weights[-1]`` и при обоих каналах отдавал
+    ``[1.0, 1.0, 1.0, 1.0, 0.7]`` — норма теряла ``NORMS_WEIGHT``.
+    """
+    from pdfgraph.norms import NORMS_WEIGHT
+    from pdfgraph.terms import TERMS_WEIGHT
+
+    monkeypatch.setenv("PDFGRAPH_CHUNK_CHANNEL", "1")
+    monkeypatch.setenv("PDFGRAPH_NORMS", "1")
+    monkeypatch.setenv("PDFGRAPH_TERMS", "1")
+    captured = _capture_weights(monkeypatch)
+    _run_fuse(store, Q_MB)
+    assert captured["weights"] == [1.0, 1.0, 1.0, NORMS_WEIGHT, TERMS_WEIGHT]

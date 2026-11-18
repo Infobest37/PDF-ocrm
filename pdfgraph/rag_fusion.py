@@ -432,10 +432,19 @@ def fuse_hybrid(lexical: list[Fragment], vector: list[Fragment],
     порядок (устойчивая сортировка). Выключатель ``PDFGRAPH_CROSSRERANK``
     — по умолчанию выключен: флаг выключен или модель недоступна —
     порядок байт-в-байт прежний.
+
+    К-6: вес каждого канала задаётся при его добавлении (параллельный
+    список ``weights``), а не по последнему индексу: нормы получают
+    ``NORMS_WEIGHT``, алиасы ``TERMS_WEIGHT`` независимо друг от друга.
+    Ни норм, ни алиасов — ``ranking_weights=None``, порядок байт-в-байт.
     """
     if limit <= 0:
         return []
     rankings: list[list[Fragment]] = [list(lexical), list(vector)]
+    # К-6: веса идут параллельно каналам; вес пишется при добавлении
+    # канала, чтобы каналы не делили один слот [-1] (прежний баг: алиасы
+    # затирали вес норм, и канал норм шёл с 1.0 вместо NORMS_WEIGHT).
+    weights: list[float] = [1.0, 1.0]
     norms_added = False
     terms_added = False
     # Ф1.23а: третий канал — FTS по чанкам (chunks_fts, флаг
@@ -447,6 +456,7 @@ def fuse_hybrid(lexical: list[Fragment], vector: list[Fragment],
             from pdfgraph.query import chunk_search
             rankings.append(chunk_search(store, question,
                                          FUSION_CHANNEL_DEPTH))
+            weights.append(1.0)
         # Ф1.24: четвёртый канал — нормы (лист со значением, а не с
         # описанием; флаг PDFGRAPH_NORMS, по умолчанию включён — Б9).
         # Вес канала 2.0 — через ranking_weights RRF, не множитель к
@@ -456,6 +466,7 @@ def fuse_hybrid(lexical: list[Fragment], vector: list[Fragment],
             from pdfgraph.norms import norm_search_fragments
             rankings.append(norm_search_fragments(
                 store, question, FUSION_CHANNEL_DEPTH))
+            weights.append(NORMS_WEIGHT)
             norms_added = True
         # Ф1.32: пятый канал — подстановка алиасов (обозначение →
         # расшифровка; флаг PDFGRAPH_TERMS, по умолчанию включён — Б9).
@@ -469,17 +480,18 @@ def fuse_hybrid(lexical: list[Fragment], vector: list[Fragment],
             if expanded is not None:
                 rankings.append(search(store, expanded, aircraft_type,
                                        FUSION_CHANNEL_DEPTH))
+                weights.append(TERMS_WEIGHT)
                 terms_added = True
+        # К-6: веса не должны разъезжаться с каналами — одна проверка
+        # здесь дешевле, чем тихий перекос весов в rrf_fuse (он берёт
+        # 1.0 для канала без веса).
+        assert len(weights) == len(rankings)
     ranking_weights = None
     if norms_added or terms_added:
-        # Ф1.32: веса по индексам каналов — базовые 1.0, канал норм 2.0,
-        # канал алиасов 0.7; ни одного канала — None (порядок прежний
-        # байт-в-байт).
-        ranking_weights = [1.0] * len(rankings)
-        if norms_added:
-            ranking_weights[-1] = NORMS_WEIGHT
-        if terms_added:
-            ranking_weights[-1] = TERMS_WEIGHT
+        # Ф1.32: веса по каналам — базовые 1.0 (лексика, вектор, чанки),
+        # канал норм NORMS_WEIGHT, канал алиасов TERMS_WEIGHT; ни одного
+        # канала — None (порядок прежний байт-в-байт).
+        ranking_weights = weights
     fused = rrf_fuse(rankings,
                      k=effective_fusion_k(), boost=effective_exact_boost(),
                      boost_kinds=EXACT_KINDS,
