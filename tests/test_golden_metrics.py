@@ -44,9 +44,9 @@ PLANNED_METRICS = (
     "refusal_on_miss", "latency_median_ms",
 )
 
-#: Полный размер золотого набора (карточка Ф1.0 + Ф1.18 + К-4г: живые
-#: вопросы владельца v05–v12 и ловушки t01–t14; из 70 записей 2 —
-#: superseded (e04, e05), 11 — todo, в метриках считаются 57).
+#: Полный размер золотого набора (карточка Ф1.0 + Ф1.18 + К-4г + К-10: живые
+#: вопросы владельца v05–v12 и ловушки t01–t14; из 70 записей 4 —
+#: superseded (e04, e05, f09, p07), 0 — todo, в метриках считаются 66).
 EXPECTED_TOTAL = 70
 
 #: Распределение записей golden-набора по mode (карточка Ф1.0 + Ф1.18 +
@@ -119,10 +119,12 @@ def test_loader_full_set(metrics):
     for mode, count in EXPECTED_PER_MODE.items():
         assert modes.count(mode) == count
     ready = [item for item in questions if item.in_metrics]
-    # К-4г: вне метрик — todo-заглушки и superseded-записи.
+    # К-4г: вне метрик — todo-заглушки и superseded-записи. К-10 закрыла
+    # последние todo, поэтому проверяется только наличие superseded и
+    # отсутствие посторонних статусов.
     outside = [item for item in questions if not item.in_metrics]
     assert ready and outside
-    assert any(item.status == "todo" for item in outside)
+    assert all(item.status in ("todo", "superseded") for item in outside)
     assert any(item.is_superseded for item in outside)
     ids = [item.id for item in questions]
     assert len(set(ids)) == len(ids)
@@ -311,8 +313,9 @@ def test_golden_run(store_copy, metrics):
     assert payload["superseded"] == [
         {"id": row.id, "question": row.question, "source_note": row.source_note}
         for row in questions if row.is_superseded]
-    assert [item["id"] for item in payload["superseded"]] == ["e04", "e05"]
-    assert payload["counts"]["superseded"] == 2
+    assert [item["id"] for item in payload["superseded"]] == [
+        "e04", "e05", "f09", "p07"]
+    assert payload["counts"]["superseded"] == 4
     assert payload["counts"]["ready"] == sum(1 for row in questions
                                              if row.in_metrics)
     assert payload["counts"]["clarify"] > 0
