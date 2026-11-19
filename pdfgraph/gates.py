@@ -103,6 +103,11 @@ MIN_TERM_LEN = 3
 #: детерминированных гейтов, предпосылка для опционального слоя
 #: «модель-верификатор» (отдельное решение владельца).
 ENABLED_GATES: tuple[str, ...] = ("numbers", "designators", "aircraft_type")
+#: К-13 (решение владельца 19.11.2026): глубина пула, в котором ищется
+#: лист с конкретикой вопроса. Пул — выдача после лидера; поиск, слияние
+#: и веса не меняются, поэтому ровно 10 фрагментов уточнения
+#: (:data:`CLARIFY_TOP_FRAGMENTS`).
+POOL_LEADER_LIMIT = 10
 # --- Разбор вопроса: обозначения, числа, типы, термины -------------------
 
 #: Токен текста: слитная цепочка букв и цифр с разделителями «-», «.», «/»
@@ -788,6 +793,53 @@ def decide_refusal(
     return failures
 
 
+# --- К-13: лист пула с конкретикой вопроса ----------------------------------
+
+
+def _document_layer(store: Store, document: str) -> str:
+    """Слой документа из таблицы ``documents``; пустая строка — нет данных."""
+    if not document:
+        return ""
+    row = store._connection.execute(
+        "SELECT layer FROM documents WHERE document = ?",
+        (document,)).fetchone()
+    return str(row[0] or "") if row is not None else ""
+
+
+def pool_leader(store: Store, question: str, fragments: list) -> object | None:
+    """К-13: лист пула, проходящий все включённые гейты конкретики.
+
+    Пул — выдача после лидера, не длиннее :data:`POOL_LEADER_LIMIT`.
+    Кандидат берётся из документа лидера; если лидер — дополнение
+    (``documents.layer = supplement``), допускается базовая книга того же
+    корпуса (``layer = base``): дополнение лишь дополняет её, а раздел
+    РТЭ живёт в базовой книге (замер К-13: t14 — лидер дополнение
+    Д-1697 кн. 2, ответ даёт РТЭ кн. 2). Лист чужого дополнения не
+    поднимается: другое дополнение — другой комплект.
+
+    Лист, который сам проваливает включённый гейт, не поднимается —
+    подъём не расширяет и не ослабляет проверку конкретики.
+    Возвращает ``None``, если кандидата нет: решение остаётся прежним.
+    """
+    if len(fragments) < 2:
+        return None
+    leader_document = str(getattr(fragments[0], "document", "") or "")
+    leader_layer = _document_layer(store, leader_document)
+    enabled = [name for name in GATE_NAMES if name in ENABLED_GATES]
+    for fragment in fragments[1:POOL_LEADER_LIMIT]:
+        document = str(getattr(fragment, "document", "") or "")
+        same_document = document == leader_document
+        base_fallback = (leader_layer == "supplement"
+                         and _document_layer(store, document) == "base")
+        if not same_document and not base_fallback:
+            continue
+        verdicts = run_all_gates(store, question, fragment)
+        if any(verdicts[name][0] == VERDICT_FAIL for name in enabled):
+            continue
+        return fragment
+    return None
+
+
 # --- Ф1.4: третий исход — уточняющий вопрос ---------------------------------
 
 #: Сколько верхних фрагментов выдачи уходит в clarify-ответ (лимит Ф1.4).
@@ -1033,6 +1085,19 @@ def decide_outcome(store: Store, question: str, fragments: list) -> Outcome:
                 "refuse",
                 gate_summary + "; " + corpus_note,
                 fragments=top)
+        # К-13: лидер провалил гейт, но в пуле есть лист документа лидера
+        # (для лидера-дополнения — лист базовой книги), который проходит
+        # все включённые гейты. Ответ даётся этим листом; поиск, слияние,
+        # веса и пороги не затрагиваются.
+        pool_page = pool_leader(store, question, fragments)
+        if pool_page is not None:
+            logger.debug(
+                "question=%r -> pool leader %r p.%s", question,
+                getattr(pool_page, "document", ""),
+                getattr(pool_page, "page", ""))
+            promoted = [pool_page] + [fragment for fragment in fragments
+                                      if fragment is not pool_page]
+            return Outcome("answer", "", fragments=promoted)
         if len(options) < CLARIFY_MIN_OPTIONS:
             return Outcome(
                 "refuse",
@@ -1066,6 +1131,7 @@ __all__ = [
     "corpus_absent_designators", "primary_aircraft_type_keys",
     "aircraft_types_without_primary",
     "clarify_options", "decide_outcome",
+    "POOL_LEADER_LIMIT", "pool_leader",
 ]
 def window_texts(store: Store, leader: object) -> list[str]:
     """Тексты соседних листов того же документа (лидер.page ± 1)."""

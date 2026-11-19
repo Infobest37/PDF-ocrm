@@ -1204,6 +1204,12 @@ def _build_answer_core(
             },
         )
 
+    # К-13: классификатор исхода может поднять лист пула с конкретикой
+    # вопроса — порядок цитат берётся из outcome.fragments, чтобы claims
+    # и verify_citations работали с тем же лидером.
+    if outcome.decision == "answer" and outcome.fragments:
+        fragments = list(outcome.fragments)
+
     if synthesis_enabled:
         from pdfgraph.rag_fusion import classify_answerability
         classification = classify_answerability(
