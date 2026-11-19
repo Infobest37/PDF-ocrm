@@ -1,0 +1,377 @@
+# Holdout — карточка К-14 (решение Р5: 20 записей, заморозить).
+# 20 записей: 8 explain | 7 procedure | 5 fault; все status = "ready",
+# все ожидают ответ (answer) с одной допустимой парой (документ, лист).
+#
+# Заморозка: SHA256 этого файла закреплён константой HOLDOUT_SHA256 в
+# tools/holdout_run.py и tests/test_holdout_set.py. Любая правка файла
+# ломает прогон и тест; менять набор — только новой карточкой.
+#
+# Как собрано (19.11.2026, этап 1): 20 вопросов по реальным листам корпуса,
+# цитаты вырезаны из pages.text по маркерам и найдены в тексте страницы
+# исходного PDF; разбор — docs/plans/2026-11-19-К14-этап1-вопросы-holdout.md.
+# Пересечений с tests/golden/questions.toml нет: ни пары (документ, лист),
+# ни текста вопроса.
+#
+# Формат — как в questions.toml (tomllib; pyyaml не добавляется).
+# expected_pages — нумерация графа (столбец pages.page) = индекс страницы
+# PDF с нуля; страница PDF = лист + 1.
+
+[[question]]
+id = "h01"
+mode = "explain"
+status = "ready"
+question = "какой диапазон частот и дискретность настройки у коротковолновой радиостанции ЯДРО-1А1"
+aircraft_type = "Ми-8МТВ"
+ata = "023.10.00"
+expected_doc = "Руководство по технической эксплуатации РТЭ Ми-8МТВ-1 кн. 5 (файл от 24.05.2023).pdf"
+expected_pages = [30]
+acceptable = [
+  { doc = "Руководство по технической эксплуатации РТЭ Ми-8МТВ-1 кн. 5 (файл от 24.05.2023).pdf", "pages.page" = 30 },
+]
+key_facts = ["2,00...17,999 МГц", "100 Гц"]
+expected_behavior = "answer"
+verified_by = "К-14 этап 1: цитата вырезана из pages.text и найдена в PDF"
+verified_at = "2026-11-19"
+notes = "Лист 30 (purpose, 023.10.00); цитата сверена с pages.text и с текстом страницы PDF 31 (19.11.2026)."
+
+[[question]]
+id = "h02"
+mode = "explain"
+status = "ready"
+question = "на каких рабочих частотах работает аварийная радиостанция Р-855А1-01"
+aircraft_type = "Ми-8МТВ"
+ata = "023.11.00"
+expected_doc = "Руководство по технической эксплуатации РТЭ Ми-8МТВ-1 кн. 5 (файл от 24.05.2023).pdf"
+expected_pages = [88]
+acceptable = [
+  { doc = "Руководство по технической эксплуатации РТЭ Ми-8МТВ-1 кн. 5 (файл от 24.05.2023).pdf", "pages.page" = 88 },
+]
+key_facts = ["121,5 МГц", "243,0 МГц"]
+expected_behavior = "answer"
+verified_by = "К-14 этап 1: цитата вырезана из pages.text и найдена в PDF"
+verified_at = "2026-11-19"
+notes = "Лист 88 (purpose, 023.11.00); цитата сверена с pages.text и с текстом страницы PDF 89 (19.11.2026)."
+
+[[question]]
+id = "h03"
+mode = "explain"
+status = "ready"
+question = "для чего предназначен автоматический переносной радиомаяк АРМ-406П"
+aircraft_type = "Ми-8МТВ"
+ata = "023.11.10"
+expected_doc = "Руководство по технической эксплуатации РТЭ Ми-8МТВ-1 кн. 5 (файл от 24.05.2023).pdf"
+expected_pages = [102]
+acceptable = [
+  { doc = "Руководство по технической эксплуатации РТЭ Ми-8МТВ-1 кн. 5 (файл от 24.05.2023).pdf", "pages.page" = 102 },
+]
+key_facts = ["КОСПАС-САРСАТ", "привод поисковых средств"]
+expected_behavior = "answer"
+verified_by = "К-14 этап 1: цитата вырезана из pages.text и найдена в PDF"
+verified_at = "2026-11-19"
+notes = "Лист 102 (purpose, 023.11.10); цитата сверена с pages.text и с текстом страницы PDF 103 (19.11.2026)."
+
+[[question]]
+id = "h04"
+mode = "explain"
+status = "ready"
+question = "сколько речевых сообщений записывает аппаратура РИ-65Б и какова длительность одного цикла воспроизведения"
+aircraft_type = "Ми-8МТВ"
+ata = "023.12.00"
+expected_doc = "Руководство по технической эксплуатации РТЭ Ми-8МТВ-1 кн. 5 (файл от 24.05.2023).pdf"
+expected_pages = [206]
+acceptable = [
+  { doc = "Руководство по технической эксплуатации РТЭ Ми-8МТВ-1 кн. 5 (файл от 24.05.2023).pdf", "pages.page" = 206 },
+]
+key_facts = ["14 сообщений", "10…12 с"]
+expected_behavior = "answer"
+verified_by = "К-14 этап 1: цитата вырезана из pages.text и найдена в PDF"
+verified_at = "2026-11-19"
+notes = "Лист 206 (purpose, 023.12.00); цитата сверена с pages.text и с текстом страницы PDF 207 (19.11.2026)."
+
+[[question]]
+id = "h05"
+mode = "explain"
+status = "ready"
+question = "на чём основан принцип работы подводного акустического маяка ПАМ-6К и как он включается"
+aircraft_type = "Ми-8МТВ"
+ata = "023.24.00"
+expected_doc = "Руководство по технической эксплуатации РТЭ Ми-8МТВ-1 кн. 5 (файл от 24.05.2023).pdf"
+expected_pages = [327]
+acceptable = [
+  { doc = "Руководство по технической эксплуатации РТЭ Ми-8МТВ-1 кн. 5 (файл от 24.05.2023).pdf", "pages.page" = 327 },
+]
+key_facts = ["ультразвуковые импульсы", "автоматическое включение"]
+expected_behavior = "answer"
+verified_by = "К-14 этап 1: цитата вырезана из pages.text и найдена в PDF"
+verified_at = "2026-11-19"
+notes = "Лист 327 (purpose, 023.24.00); цитата сверена с pages.text и с текстом страницы PDF 328 (19.11.2026)."
+
+[[question]]
+id = "h06"
+mode = "explain"
+status = "ready"
+question = "для чего предназначено переговорное устройство СПУ-7"
+aircraft_type = "Ми-8МТВ"
+ata = "023.40.00"
+expected_doc = "Руководство по технической эксплуатации РТЭ Ми-8МТВ-1 кн. 5 (файл от 24.05.2023).pdf"
+expected_pages = [380]
+acceptable = [
+  { doc = "Руководство по технической эксплуатации РТЭ Ми-8МТВ-1 кн. 5 (файл от 24.05.2023).pdf", "pages.page" = 380 },
+]
+key_facts = ["внутривертолётная связь", "выход на внешнюю связь", "прослушивание сигналов"]
+expected_behavior = "answer"
+verified_by = "К-14 этап 1: цитата вырезана из pages.text и найдена в PDF"
+verified_at = "2026-11-19"
+notes = "Лист 380 (purpose, 023.40.00); цитата сверена с pages.text и с текстом страницы PDF 381 (19.11.2026)."
+
+[[question]]
+id = "h07"
+mode = "explain"
+status = "ready"
+question = "для чего предназначены пиропатроны противопожарной системы и из каких баллонов подаётся огнегасящая жидкость"
+aircraft_type = "Ми-8МТВ"
+ata = "129.10.00"
+expected_doc = "РТЭ Ми-8МТВ-1 кн. 6 (изм. от 08.07.2025).pdf"
+expected_pages = [14]
+acceptable = [
+  { doc = "РТЭ Ми-8МТВ-1 кн. 6 (изм. от 08.07.2025).pdf", "pages.page" = 14 },
+]
+key_facts = ["огнегасящая жидкость", "баллоны УБШ4-4"]
+expected_behavior = "answer"
+verified_by = "К-14 этап 1: цитата вырезана из pages.text и найдена в PDF"
+verified_at = "2026-11-19"
+notes = "Лист 14 (purpose, 129.10.00); цитата сверена с pages.text и с текстом страницы PDF 15 (19.11.2026)."
+
+[[question]]
+id = "h08"
+mode = "explain"
+status = "ready"
+question = "на сколько человек рассчитаны откидные десантные сиденья в грузовой кабине вертолёта"
+aircraft_type = "Ми-8МТВ"
+ata = "132.10.00"
+expected_doc = "РТЭ Ми-8МТВ-1 кн. 6 (изм. от 08.07.2025).pdf"
+expected_pages = [130]
+acceptable = [
+  { doc = "РТЭ Ми-8МТВ-1 кн. 6 (изм. от 08.07.2025).pdf", "pages.page" = 130 },
+]
+key_facts = ["22 человека"]
+expected_behavior = "answer"
+verified_by = "К-14 этап 1: цитата вырезана из pages.text и найдена в PDF"
+verified_at = "2026-11-19"
+notes = "Лист 130 (purpose, 132.10.00); цитата сверена с pages.text и с текстом страницы PDF 131 (19.11.2026)."
+
+[[question]]
+id = "h09"
+mode = "procedure"
+status = "ready"
+question = "какое давление в основной гидросистеме должно быть при проверке работоспособности автопилота АП-34Б"
+aircraft_type = "Ми-8МТВ"
+ata = "022.10.00"
+expected_doc = "Ми-8МТВ-1.0000.00 РЭ.РО.Д-1263 ч. 2 для вертолета 25555.pdf"
+expected_pages = [16]
+acceptable = [
+  { doc = "Ми-8МТВ-1.0000.00 РЭ.РО.Д-1263 ч. 2 для вертолета 25555.pdf", "pages.page" = 16 },
+]
+key_facts = ["4200...7300 kPa", "42...73 kgf/cm2"]
+expected_behavior = "answer"
+verified_by = "К-14 этап 1: цитата вырезана из pages.text и найдена в PDF"
+verified_at = "2026-11-19"
+notes = "Лист 16 (techcard, 022.10.00); цитата сверена с pages.text и с текстом страницы PDF 17 (19.11.2026)."
+
+[[question]]
+id = "h10"
+mode = "procedure"
+status = "ready"
+question = "что делают с аккумуляторными батареями 20НКБН-25 при проверке по пункту 024.30.00a и каким инструментом"
+aircraft_type = "Ми-8МТВ"
+ata = "024.30.00"
+expected_doc = "Ми-8МТВ-1.0000.00 РЭ.РО.Д-1263 ч. 2 для вертолета 25555.pdf"
+expected_pages = [38]
+acceptable = [
+  { doc = "Ми-8МТВ-1.0000.00 РЭ.РО.Д-1263 ч. 2 для вертолета 25555.pdf", "pages.page" = 38 },
+]
+key_facts = ["снять и отправить на АЗС", "Регламент Г73.536.608 РО", "отвертка L=250 мм"]
+expected_behavior = "answer"
+verified_by = "К-14 этап 1: цитата вырезана из pages.text и найдена в PDF"
+verified_at = "2026-11-19"
+notes = "Лист 38 (techcard, 024.30.00); цитата сверена с pages.text и с текстом страницы PDF 39 (19.11.2026)."
+
+[[question]]
+id = "h11"
+mode = "procedure"
+status = "ready"
+question = "что проверяют при осмотре осветительного оборудования пассажирского салона и бытовых отсеков"
+aircraft_type = "Ми-8МТВ"
+ata = "033.20.00"
+expected_doc = "Ми-8МТВ-1.0000.00 РЭ.РО.Д-1263 ч. 2 для вертолета 25555.pdf"
+expected_pages = [78]
+acceptable = [
+  { doc = "Ми-8МТВ-1.0000.00 РЭ.РО.Д-1263 ч. 2 для вертолета 25555.pdf", "pages.page" = 78 },
+]
+key_facts = ["стёкла чистые", "без повреждений"]
+expected_behavior = "answer"
+verified_by = "К-14 этап 1: цитата вырезана из pages.text и найдена в PDF"
+verified_at = "2026-11-19"
+notes = "Лист 78 (techcard, 033.20.00); цитата сверена с pages.text и с текстом страницы PDF 79 (19.11.2026)."
+
+[[question]]
+id = "h12"
+mode = "procedure"
+status = "ready"
+question = "как соединяют высотомер UI5035Р2 с воздушной системой и какой инструмент для этого нужен"
+aircraft_type = "Ми-8МТВ"
+ata = "034.10.00"
+expected_doc = "Ми-8МТВ-1.0000.00 РЭ.РО.Д-1263 ч. 2 для вертолета 25555.pdf"
+expected_pages = [92]
+acceptable = [
+  { doc = "Ми-8МТВ-1.0000.00 РЭ.РО.Д-1263 ч. 2 для вертолета 25555.pdf", "pages.page" = 92 },
+]
+key_facts = ["дюритовый шланг", "отвертка L=155 мм", "проволока КО-0,8"]
+expected_behavior = "answer"
+verified_by = "К-14 этап 1: цитата вырезана из pages.text и найдена в PDF"
+verified_at = "2026-11-19"
+notes = "Лист 92 (techcard, 034.10.00); цитата сверена с pages.text и с текстом страницы PDF 93 (19.11.2026)."
+
+[[question]]
+id = "h13"
+mode = "procedure"
+status = "ready"
+question = "какое время готовности речевого информатора АЛМАЗ-УП допускается при проверке в режиме ПРОВЕРКА"
+aircraft_type = "Ми-8МТВ"
+ata = "023.12.00"
+expected_doc = "Ми-8МТВ-1.0000.00 РЭ.РО.Д-1263 ч. 3 для вертолета 25555.pdf"
+expected_pages = [22]
+acceptable = [
+  { doc = "Ми-8МТВ-1.0000.00 РЭ.РО.Д-1263 ч. 3 для вертолета 25555.pdf", "pages.page" = 22 },
+]
+key_facts = ["не более 1 мин"]
+expected_behavior = "answer"
+verified_by = "К-14 этап 1: цитата вырезана из pages.text и найдена в PDF"
+verified_at = "2026-11-19"
+notes = "Лист 22 (techcard, 023.12.00); цитата сверена с pages.text и с текстом страницы PDF 23 (19.11.2026)."
+
+[[question]]
+id = "h14"
+mode = "procedure"
+status = "ready"
+question = "разрешается ли согласовывать шкалы высотомеров непосредственно на вертолёте"
+aircraft_type = "Ми-8МТВ"
+ata = "034.10.00"
+expected_doc = "Регламент технического обслуживания Часть 2 Ми-8МТВ-1 А и РЭО (изм. 57 от 15.12.2023).pdf"
+expected_pages = [40]
+acceptable = [
+  { doc = "Регламент технического обслуживания Часть 2 Ми-8МТВ-1 А и РЭО (изм. 57 от 15.12.2023).pdf", "pages.page" = 40 },
+]
+key_facts = ["согласование шкал на вертолёте ЗАПРЕЩАЕТСЯ"]
+expected_behavior = "answer"
+verified_by = "К-14 этап 1: цитата вырезана из pages.text и найдена в PDF"
+verified_at = "2026-11-19"
+notes = "Лист 40 (other, 034.10.00); цитата сверена с pages.text и с текстом страницы PDF 41 (19.11.2026)."
+
+[[question]]
+id = "h15"
+mode = "procedure"
+status = "ready"
+question = "какой момент затяжки винтов на выводах А, В, С, N генератора ГТ40ПЧ8Б"
+aircraft_type = "Ми-8МТВ"
+ata = "024.21.02"
+expected_doc = "Генераторы ГТ40ПЧ8Б  ГТ40ПЧ8В  РТЭ (изм. 10 от 29.02.2012)_OCR.pdf"
+expected_pages = [45]
+acceptable = [
+  { doc = "Генераторы ГТ40ПЧ8Б  ГТ40ПЧ8В  РТЭ (изм. 10 от 29.02.2012)_OCR.pdf", "pages.page" = 45 },
+]
+key_facts = ["(16,5+1) Нм", "(1,65+0,1) кгсм"]
+expected_behavior = "answer"
+verified_by = "К-14 этап 1: цитата вырезана из pages.text и найдена в PDF"
+verified_at = "2026-11-19"
+notes = "Лист 45 (techcard, 024.21.02); цитата сверена с pages.text и с текстом страницы PDF 46 (19.11.2026)."
+
+[[question]]
+id = "h16"
+mode = "fault"
+status = "ready"
+question = "что делать, если радиостанция ЯДРО-1А1 не работает ни в режиме ПРИЕМ, ни в режиме ПЕРЕДАЧА"
+aircraft_type = "Ми-8МТВ"
+ata = "023.10.00"
+expected_doc = "Руководство по технической эксплуатации РТЭ Ми-8МТВ-1 кн. 5 (файл от 24.05.2023).pdf"
+expected_pages = [44]
+acceptable = [
+  { doc = "Руководство по технической эксплуатации РТЭ Ми-8МТВ-1 кн. 5 (файл от 24.05.2023).pdf", "pages.page" = 44 },
+]
+key_facts = ["АЗС (1/37) СВЯЗН. РС", "заменить АЗС"]
+expected_behavior = "answer"
+verified_by = "К-14 этап 1: цитата вырезана из pages.text и найдена в PDF"
+verified_at = "2026-11-19"
+notes = "Лист 44 (faults, 023.10.00); цитата сверена с pages.text и с текстом страницы PDF 45 (19.11.2026)."
+
+[[question]]
+id = "h17"
+mode = "fault"
+status = "ready"
+question = "что делать, если на пульте РИ-65Б не горит табло ВКЛЮЧИ РИ-65"
+aircraft_type = "Ми-8МТВ"
+ata = "023.12.00"
+expected_doc = "Руководство по технической эксплуатации РТЭ Ми-8МТВ-1 кн. 5 (файл от 24.05.2023).pdf"
+expected_pages = [214]
+acceptable = [
+  { doc = "Руководство по технической эксплуатации РТЭ Ми-8МТВ-1 кн. 5 (файл от 24.05.2023).pdf", "pages.page" = 214 },
+]
+key_facts = ["предохранитель ПМ-2 РЕЧЕВ. ИНФ", "заменить предохранитель"]
+expected_behavior = "answer"
+verified_by = "К-14 этап 1: цитата вырезана из pages.text и найдена в PDF"
+verified_at = "2026-11-19"
+notes = "Лист 214 (faults, 023.12.00); цитата сверена с pages.text и с текстом страницы PDF 215 (19.11.2026)."
+
+[[question]]
+id = "h18"
+mode = "fault"
+status = "ready"
+question = "что делают со швартовочной сеткой при механических повреждениях"
+aircraft_type = "Ми-8МТВ"
+ata = "132.30.00"
+expected_doc = "РТЭ Ми-8МТВ-1 кн. 6 (изм. от 08.07.2025).pdf"
+expected_pages = [278]
+acceptable = [
+  { doc = "РТЭ Ми-8МТВ-1 кн. 6 (изм. от 08.07.2025).pdf", "pages.page" = 278 },
+]
+key_facts = ["сетку заменить"]
+expected_behavior = "answer"
+verified_by = "К-14 этап 1: цитата вырезана из pages.text и найдена в PDF"
+verified_at = "2026-11-19"
+notes = "Лист 278 (faults, 132.30.00); цитата сверена с pages.text и с текстом страницы PDF 279 (19.11.2026)."
+
+[[question]]
+id = "h19"
+mode = "fault"
+status = "ready"
+question = "почему нет вращения карданных соединений внешней подвески при создании усилия от руки и как это устранить"
+aircraft_type = "Ми-8МТВ"
+ata = "132.50.00"
+expected_doc = "РТЭ Ми-8МТВ-1 кн. 6 (изм. от 08.07.2025).pdf"
+expected_pages = [326]
+acceptable = [
+  { doc = "РТЭ Ми-8МТВ-1 кн. 6 (изм. от 08.07.2025).pdf", "pages.page" = 326 },
+]
+key_facts = ["НЕФРАС", "смазка АМС-1 (АМС-3)", "(60±10) кгс•см"]
+expected_behavior = "answer"
+verified_by = "К-14 этап 1: цитата вырезана из pages.text и найдена в PDF"
+verified_at = "2026-11-19"
+notes = "Лист 326 (faults, 132.50.00); цитата сверена с pages.text и с текстом страницы PDF 327 (19.11.2026)."
+
+[[question]]
+id = "h20"
+mode = "fault"
+status = "ready"
+question = "что проверить, если при установке ручки переключателя в положение СВЯЗЬ не слышно шума в микротелефоне на одном из каналов, а в режиме МАЯК тон слышен"
+aircraft_type = "Ми-8МТВ"
+ata = "023.11.00"
+expected_doc = "Руководство по технической эксплуатации РТЭ Ми-8МТВ-1 кн. 5 (файл от 24.05.2023).pdf"
+expected_pages = [92]
+acceptable = [
+  { doc = "Руководство по технической эксплуатации РТЭ Ми-8МТВ-1 кн. 5 (файл от 24.05.2023).pdf", "pages.page" = 92 },
+]
+key_facts = ["тракт промежуточной частоты", "осмотреть монтаж", "заменить микросборку"]
+expected_behavior = "answer"
+verified_by = "К-14 этап 1: цитата вырезана из pages.text и найдена в PDF"
+verified_at = "2026-11-19"
+notes = "Лист 92 (faults, 023.11.00); цитата сверена с pages.text и с текстом страницы PDF 93 (19.11.2026)."
