@@ -32,10 +32,17 @@ graph.db*
 # Документация и рабочие каталоги — вне контекста Cline
 PROGRESS.md
 docs/HISTORY.md
-docs/AUDIT_FOR_PLANNER.md
+docs/escalations/
+docs/tests_manual.md
 docs/plans/
 docs/superpowers/
 data/
 dist/
 reports/
 tmp_*
+
+# Служебные каталоги инструментов — вне контекста Cline
+.codebase-memory/
+.superpowers/
+.impeccable/
+.idea/
