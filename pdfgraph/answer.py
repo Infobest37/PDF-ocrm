@@ -1073,6 +1073,98 @@ def _value_leader_state(store: Store, question: str,
     return fragments, "mention", _mention_note(question, parameter)
 
 
+# --- К-20: агрегат в порядке выдачи -------------------------------------------
+
+#: Книга-агрегат, чьи листы предпочитаются, когда вопрос про двигатель
+#: (признак книги — ``documents.aggregate``, карточка К-19).
+_ENGINE_AGGREGATES = frozenset({"ТВ3-117"})
+
+#: «Двигатель» в вопросе — ТВ3-117; «ВСУ» и её обозначения — АИ-9В и SAFIR.
+#: Правило работает только в сторону двигателя: в golden есть запись p19,
+#: где вопрос про ВСУ SAFIR, а параметр напечатан в РЭ двигателя (п. 2.3.24).
+_ENGINE_WORDS = re.compile(r"двигател", re.IGNORECASE)
+_APU_WORDS = re.compile(r"\bвсу\b|вспомогательн|аи-?9|safir|сафир", re.IGNORECASE)
+
+
+def names_engine(question: str) -> bool:
+    """Вопрос про двигатель и не про ВСУ; иначе правило не включается."""
+    engine = bool(_ENGINE_WORDS.search(question))
+    apu = bool(_APU_WORDS.search(question))
+    return engine and not apu
+
+
+def named_aggregates(question: str) -> frozenset[str]:
+    """Книги, чьи листы предпочитаются: только ТВ3-117 и только по слову."""
+    return _ENGINE_AGGREGATES if names_engine(question) else frozenset()
+
+
+def _aggregate_by_document(store: Store) -> dict[str, str]:
+    """Признак агрегата по книгам; пусто, если колонки нет (база до v9)."""
+    try:
+        rows = store._connection.execute(
+            "SELECT document, aggregate FROM documents").fetchall()
+    except (sqlite3.OperationalError, TypeError, AttributeError) as error:
+        logger.warning("documents.aggregate unavailable: %s", error)
+        return {}
+    return {row[0]: (row[1] or "") for row in rows}
+
+
+def _split_by_aggregate(store: Store, question: str,
+                        fragments: list[Fragment]
+                        ) -> tuple[list[Fragment], list[Fragment]]:
+    """(листы названного агрегата и книги без признака, листы чужого).
+
+    Пустые группы — правило не включается: агрегат в вопросе не назван
+    или названы оба.
+    """
+    named = named_aggregates(question)
+    if not named or not fragments:
+        return list(fragments), []
+    aggregates = _aggregate_by_document(store)
+    own: list[Fragment] = []
+    foreign: list[Fragment] = []
+    for fragment in fragments:
+        aggregate = aggregates.get(fragment.document, "")
+        if aggregate and aggregate not in named:
+            foreign.append(fragment)
+        else:
+            own.append(fragment)
+    return own, foreign
+
+
+def prefer_aggregate_order(store: Store, question: str,
+                           fragments: list[Fragment]) -> list[Fragment]:
+    """Опустить листы книг чужого агрегата ниже листов двигателя.
+
+    Правило включается только по слову «двигатель» (без слов «ВСУ»,
+    «вспомогательная», «АИ-9», «Safir»): тогда листы книг АИ-9В и SAFIR
+    уходят в конец выдачи. Книги без признака (РТЭ вертолёта, редуктор,
+    регламенты, каталоги) равноправны и не двигаются: решение владельца
+    20.11.2026 — «ответ может быть и в РТЭ, главное про двигатель ТВ3-117».
+
+    Ничего не выбрасывается: состав выдачи и порядок внутри групп прежние,
+    ``snippet`` и ``score`` не меняются, поэтому цитаты и
+    :func:`pdfgraph.verify.verify_citations` не затрагиваются.
+    """
+    own, foreign = _split_by_aggregate(store, question, fragments)
+    return own + foreign
+
+
+def without_foreign_aggregate(store: Store, question: str,
+                              fragments: list[Fragment]) -> list[Fragment]:
+    """Убрать из ответа листы чужого агрегата, если есть чем ответить.
+
+    Дословные цитаты из книги ВСУ на вопрос про двигатель — не ответ, а
+    соседняя техника; после отсечения цитируются только листы названного
+    агрегата и книги без признака. Если своего не осталось, возвращается
+    исходная выдача: правило меняет приоритет, но не лишает ответа.
+    """
+    own, foreign = _split_by_aggregate(store, question, fragments)
+    if not foreign or not own:
+        return list(fragments)
+    return own
+
+
 def _build_answer_core(
     store: Store,
     question: str,
@@ -1151,6 +1243,9 @@ def _build_answer_core(
     # кусок с kind="continuation" (Ф1.0). Вызывается после любой ветки
     # поиска — к отказу (пустой список) ничего не добавляет.
     fragments = expand_continuations(store, fragments)
+    # К-20: листы книг чужого агрегата — ниже листов названного в вопросе.
+    # Гейты ниже смотрят уже на этот порядок; состав выдачи не меняется.
+    fragments = prefer_aggregate_order(store, question, fragments)
     mode = "rag-fusion" if use_rag_fusion else "обычный поиск"
     synthesis_enabled = bool(
         use_synthesis and llm_settings is not None
@@ -1259,6 +1354,10 @@ def _build_answer_core(
     # claims строятся ПОСЛЕ перестановки, Claim.evidence корректен.
     fragments, answer_state, mention_note = _value_leader_state(
         store, question, fragments)
+    # К-20: перестановка «лидер со значением» не должна возвращать книгу
+    # чужого агрегата наверх, и цитировать её в ответе тоже не надо:
+    # листы названного агрегата и книги без признака остаются, чужие — нет.
+    fragments = without_foreign_aggregate(store, question, fragments)
     logger.debug("question=%r -> answer_state=%s", question, answer_state)
 
     if synthesis_enabled:
