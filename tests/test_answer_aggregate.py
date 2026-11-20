@@ -200,13 +200,19 @@ def test_engine_answer_does_not_cite_apu_book(tmp_path, monkeypatch):
     Поиск подменён (как в tests/test_answer.py): канал отдаёт первым лист
     АИ-9В — ровно тот случай, что владелец увидел в живой программе.
     К-21: книга двигателя приходит параметром ``engine`` (шаг выбора книги
-    стоит до ответа, поэтому без параметра ответа здесь уже нет).
+    стоит до ответа, поэтому без параметра ответа здесь уже нет), а в
+    поисковый запрос подставляется её имя — поэтому листы называют
+    двигатель, как настоящие листы РЭ.
     """
     import pdfgraph.answer as answer_module
 
     store = make_store(tmp_path, [TV3, AI9])
     try:
-        fragments = [sheet(AI9, 0.95), sheet(TV3, 0.94)]
+        for document, name in ((TV3, "ТВ3-117"), (AI9, "АИ-9В")):
+            text = f"{name} {SNIPPET}"
+            store.upsert_page(document, 2, "Ми-8МТВ", "072.00.00", "", text,
+                              text.lower())
+        fragments = [sheet(AI9, 0.95, page=2), sheet(TV3, 0.94, page=2)]
         monkeypatch.setattr(answer_module, "search",
                             lambda *_args, **_kwargs: list(fragments))
         answer = build_answer(store, ENGINE_QUESTION, "Ми-8МТВ",
@@ -397,5 +403,82 @@ def test_build_answer_engine_does_not_leave_without_fragments(tmp_path,
         answer = build_answer(store, ENGINE_QUESTION, "Ми-8МТВ",
                               search_mode="lexical", engine="ТВ3-117")
         assert [item.document for item in answer.fragments] == [AI9]
+    finally:
+        store.close()
+
+
+# --- К-21: книга в тексте поискового запроса (решение владельца 20.11.2026) ---
+
+
+def test_engine_choice_puts_chosen_book_first(tmp_path, monkeypatch):
+    """К-21: листы выбранной книги идут первыми, даже если поиск дал их ниже.
+
+    Состав выдачи не меняется (книги без признака остаются подтверждением:
+    информация про двигатель бывает и в РТЭ), меняется только порядок —
+    первая цитата берётся из книги, которую выбрал инженер.
+    """
+    import pdfgraph.answer as answer_module
+
+    store = make_store(tmp_path, [PLANER, SAFIR, TV3])
+    try:
+        fragments = [sheet(PLANER, 0.99), sheet(TV3, 0.98), sheet(SAFIR, 0.97)]
+        monkeypatch.setattr(answer_module, "search",
+                            lambda *_args, **_kwargs: list(fragments))
+        answer = build_answer(store, ENGINE_QUESTION, "Ми-8МТВ",
+                              search_mode="lexical", engine="SAFIR")
+        assert answer.fragments[0].document == SAFIR
+        assert answer.fragments[0].score == 0.97
+        assert answer.claims[0].evidence[0] == 0
+        assert {answer.fragments[index].document
+                for claim in answer.claims for index in claim.evidence} == {
+                    SAFIR, PLANER}
+    finally:
+        store.close()
+
+
+def test_engine_param_composes_search_query(tmp_path, monkeypatch):
+    """Выбранная книга подставляется в текст поискового запроса.
+
+    Владелец 20.11.2026: программа «собирает вопрос до кучи» — вопрос
+    «как проверить давление масла в двигателе?» с выбранной книгой SAFIR
+    ищется как «как проверить давление масла в двигателе SAFIR?». Вопрос
+    ответа, цитаты и машинная проверка остаются прежними.
+    """
+    import pdfgraph.answer as answer_module
+
+    store = make_store(tmp_path, [TV3, AI9, SAFIR])
+    seen: list[str] = []
+
+    def fake_search(_store, question, *_args, **_kwargs):
+        seen.append(question)
+        return [sheet(SAFIR)]
+
+    try:
+        monkeypatch.setattr(answer_module, "search", fake_search)
+        answer = build_answer(
+            store, "как проверить давление масла в двигателе?", "Ми-8МТВ",
+            search_mode="lexical", engine="SAFIR")
+        assert seen == ["как проверить давление масла в двигателе SAFIR?"]
+        assert answer.question == "как проверить давление масла в двигателе?"
+    finally:
+        store.close()
+
+
+def test_engine_param_appends_name_without_question_mark(tmp_path, monkeypatch):
+    """Вопрос без «?» получает имя книги в конце — ровно один раз."""
+    import pdfgraph.answer as answer_module
+
+    store = make_store(tmp_path, [TV3])
+    seen: list[str] = []
+
+    def fake_search(_store, question, *_args, **_kwargs):
+        seen.append(question)
+        return [sheet(TV3)]
+
+    try:
+        monkeypatch.setattr(answer_module, "search", fake_search)
+        build_answer(store, ENGINE_QUESTION, "Ми-8МТВ", search_mode="lexical",
+                     engine="ТВ3-117")
+        assert seen == [f"{ENGINE_QUESTION} ТВ3-117"]
     finally:
         store.close()

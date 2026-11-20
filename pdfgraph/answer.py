@@ -1261,6 +1261,46 @@ def filter_by_engine(store: Store, engine: str,
             if (aggregates.get(fragment.document) or "") in ("", engine)]
 
 
+def engine_query_text(question: str, engine: str | None) -> str:
+    """К-21: текст поискового запроса с именем выбранной книги.
+
+    Решение владельца 20.11.2026: программа «собирает вопрос до кучи» —
+    после шага выбора книги вопрос «как проверить давление масла в
+    двигателе?» ищется как «как проверить давление масла в двигателе
+    SAFIR?». Имя ставится перед конечным «?»; уже названная в вопросе
+    книга второй раз не добавляется. Это только запрос поиска: вопрос
+    ответа, цитаты и :func:`pdfgraph.verify.verify_citations` не меняются.
+    """
+    if not engine:
+        return question
+    text = " ".join((question or "").split())
+    if not text:
+        return engine
+    if named_engine(text) == engine:
+        return text
+    if text.endswith("?"):
+        return f"{text[:-1].rstrip()} {engine}?"
+    return f"{text} {engine}"
+
+
+def order_by_engine(store: Store, engine: str,
+                    fragments: list[Fragment]) -> list[Fragment]:
+    """К-21: листы выбранной книги — первыми, порядок внутри прежний.
+
+    Состав выдачи не меняется: книги без признака агрегата (РТЭ, РО,
+    каталоги) остаются подтверждением — информация про двигатель бывает
+    и там, — но первая цитата берётся из книги, которую выбрал инженер.
+    ``score`` и ``snippet`` не затрагиваются, поэтому цитаты и
+    :func:`pdfgraph.verify.verify_citations` работают как раньше.
+    """
+    aggregates = _aggregate_by_document(store)
+    own = [fragment for fragment in fragments
+           if (aggregates.get(fragment.document) or "") == engine]
+    rest = [fragment for fragment in fragments
+            if (aggregates.get(fragment.document) or "") != engine]
+    return own + rest
+
+
 def _question_stems(question: str) -> list[str]:
     """Основы слов вопроса для сверки с названием работы (первые 6 букв)."""
     words = re.findall(r"[а-яёa-z0-9\-]{4,}",
@@ -1352,10 +1392,14 @@ def _build_answer_core(
     ``min_score`` threshold and existing positional arguments are unchanged.
 
     ``engine`` (К-21) — книга двигателя, выбранная на шаге ``ask_engine``:
-    выдача сужается до её листов и книг без признака агрегата, а лист-
-    техкарта с совпадением названия работы поднимается в лидеры. Без
-    ``engine`` и без имени двигателя в вопросе вопрос-процедура получает
-    исход ``ask_engine`` (поле ``engine_choice``) вместо ответа.
+    её имя подставляется в текст поискового запроса (:func:`engine_query_text`),
+    поиск, порядок К-20 и гейты работают по составному тексту, выдача
+    сужается до её листов и книг без признака агрегата, её листы идут
+    первыми (:func:`order_by_engine`), а лист-техкарта с совпадением
+    названия работы поднимается в лидеры. Вопрос ответа, ``snippet`` и
+    проверка цитат остаются на исходном тексте. Без ``engine`` и без имени
+    двигателя в вопросе вопрос-процедура получает исход ``ask_engine``
+    (поле ``engine_choice``) вместо ответа.
 
     ``search_mode`` переопределяет режим гибридного поиска из
     ``PDFGRAPH_SEARCH_MODE`` (:func:`pdfgraph.query.effective_search_mode`):
@@ -1369,9 +1413,17 @@ def _build_answer_core(
     дословным фрагментом ``kind="continuation"`` (источник цитирует
     «листы N–N+1», когда подтверждены оба листа).
     """
+    # К-21 (решение владельца 20.11.2026): книга, выбранная на шаге
+    # ask_engine, подставляется в текст поискового запроса — поиск идёт
+    # «по вопросу с книгой», как если бы инженер набрал её сам. Вопрос
+    # ответа, гейты, цитаты и verify остаются на исходном тексте.
+    search_question = engine_query_text(question, engine)
+    if search_question != question:
+        logger.debug("engine=%s -> поисковый запрос %r", engine,
+                     search_question)
     if use_rag_fusion:
         from pdfgraph.rag_fusion import rag_search
-        fragments = rag_search(store, question, aircraft_type, limit=10,
+        fragments = rag_search(store, search_question, aircraft_type, limit=10,
                                settings=llm_settings, search_mode=search_mode)
     else:
         # Лексический поиск остаётся патчабельным входом существующих
@@ -1388,7 +1440,8 @@ def _build_answer_core(
         # топ-50 (широкий пул карточки); с выключенным — прежние топ-10,
         # порядок байт-в-байт прежний.
         rerank_on = effective_rerank_enabled()
-        fragments = search(store, question, aircraft_type, channel_depth)[
+        fragments = search(store, search_question, aircraft_type,
+                           channel_depth)[
             :channel_depth if rerank_on else 10]
         mode_now = (effective_search_mode()
                     if search_mode is None else search_mode)
@@ -1398,14 +1451,14 @@ def _build_answer_core(
         if techcard_query(question):
             pass
         elif mode_now != "lexical" and (mode_now == "hybrid_full" or fragments):
-            vector_ranking = vector_search(store, question,
+            vector_ranking = vector_search(store, search_question,
                                            limit=channel_depth,
                                            aircraft_type=aircraft_type)
             fragments = fuse_hybrid(fragments, vector_ranking,
                                     limit=10,
                                     spec_fn=make_specificity_fn(
-                                        store, question),
-                                    store=store, question=question,
+                                        store, search_question),
+                                    store=store, question=search_question,
                                     aircraft_type=aircraft_type)
     # Лист-продолжение таблицы расширяется предыдущим листом: дословный
     # кусок с kind="continuation" (Ф1.0). Вызывается после любой ветки
@@ -1413,7 +1466,9 @@ def _build_answer_core(
     fragments = expand_continuations(store, fragments)
     # К-20: листы книг чужого агрегата — ниже листов названного в вопросе.
     # Гейты ниже смотрят уже на этот порядок; состав выдачи не меняется.
-    fragments = prefer_aggregate_order(store, question, fragments)
+    # К-21: агрегат берётся из составного запроса — иначе слово «двигатель»
+    # в исходном вопросе читается как ТВ3-117 и выбор ВСУ не действует.
+    fragments = prefer_aggregate_order(store, search_question, fragments)
     mode = "rag-fusion" if use_rag_fusion else "обычный поиск"
     synthesis_enabled = bool(
         use_synthesis and llm_settings is not None
@@ -1466,7 +1521,7 @@ def _build_answer_core(
     # гейт-провала на однородной выдаче (уточнять нечем); поиск, слияние
     # и verify_citations не затрагиваются (verify вызывается дальше).
     from pdfgraph.gates import decide_outcome
-    outcome = decide_outcome(store, question, fragments)
+    outcome = decide_outcome(store, search_question, fragments)
     if outcome.decision == "refuse":
         logger.debug("question=%r -> refusal (gates): %s", question,
                      outcome.reason)
@@ -1554,7 +1609,13 @@ def _build_answer_core(
     # К-20: перестановка «лидер со значением» не должна возвращать книгу
     # чужого агрегата наверх, и цитировать её в ответе тоже не надо:
     # листы названного агрегата и книги без признака остаются, чужие — нет.
-    fragments = without_foreign_aggregate(store, question, fragments)
+    # К-21: агрегат берётся из составного запроса — иначе выбор книги ВСУ
+    # отменяется словом «двигатель» в исходном вопросе.
+    fragments = without_foreign_aggregate(store, search_question, fragments)
+    # К-21: первая цитата — из книги, выбранной на шаге ask_engine; книги
+    # без признака остаются ниже как подтверждение.
+    if engine is not None:
+        fragments = order_by_engine(store, engine, fragments)
     logger.debug("question=%r -> answer_state=%s", question, answer_state)
 
     if synthesis_enabled:
@@ -1672,7 +1733,11 @@ def build_answer(
     # применяются, иначе выбор книги стал бы отказом.
     if answer.engine_choice is None and not answer.refusal \
             and not answer.clarification:
-        page_outcome = page_kind_verdict(store, question, answer.fragments)
+        # К-21: вердикты типа листа и нормы смотрят на составной запрос —
+        # при выбранной книге техкарта ищется в ней, а не в общей выдаче.
+        verdict_question = engine_query_text(question, engine)
+        page_outcome = page_kind_verdict(store, verdict_question,
+                                         answer.fragments)
         if page_outcome.decision == "refuse":
             answer = Answer(question=question, claims=[],
                             fragments=page_outcome.fragments,
