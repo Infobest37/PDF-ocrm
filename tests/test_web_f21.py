@@ -278,6 +278,21 @@ def test_ask_engine_choice_status_code_3_and_book_in_filter(tmp_path,
     assert second["engine_choice"] is None
 
 
+def test_app_js_retires_used_step_options():
+    """К-21: кнопки отработанного шага гасятся после клика.
+
+    Живой прогон 20.11.2026: кнопка выбора книги оставалась активной, и
+    повторный клик уходил на сервер вторым выбором — ответ «Сессия
+    потеряна, повторите вопрос.» (вариантов у уточнения уже нет).
+    """
+    app_js = (REPO_ROOT / "pdfgraph" / "web" / "static" /
+              "app.js").read_text(encoding="utf-8")
+    assert "function retireOptions" in app_js
+    assert "button.disabled = true" in app_js
+    assert "liveOptions = options" in app_js
+    assert app_js.count("retireOptions()") >= 2
+
+
 def test_ask_engine_choice_logged_with_own_outcome(tmp_path, monkeypatch):
     """К-21: в web.log исход шага — ``ask_engine``, не ``answer``."""
     import pdfgraph.web.app as web_app
