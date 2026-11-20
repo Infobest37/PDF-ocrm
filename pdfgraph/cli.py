@@ -767,7 +767,7 @@ def _cmd_docs_list(args: argparse.Namespace) -> int:
             "SELECT document, family, aircraft_type, layer, target, "
             "applicability_serials, applicability_scope, "
             "applicability_source, revision_no, revision_date, "
-            "supersedes, review_status, notes FROM documents "
+            "supersedes, review_status, notes, aggregate FROM documents "
             "ORDER BY document").fetchall()
     finally:
         store.close()
@@ -781,17 +781,19 @@ def _cmd_docs_list(args: argparse.Namespace) -> int:
             f"источник={row[7]}\n"
             f"    ревизия: №{row[8] if row[8] is not None else '—'} "
             f"{row[9] or '—'}; supersedes={row[10] or '—'}\n"
+            f"    агрегат={row[13] if row[13] is not None else 'не задан'}\n"
             f"    статус={row[11]} заметки={row[12] or '—'}")
     return 0
 
 
 def _cmd_docs_fill(args: argparse.Namespace) -> int:
     """CLI-handler: docs-fill (Ф0.3б) — идемпотентное заполнение."""
-    from pdfgraph.documents import fill_missing
+    from pdfgraph.documents import fill_aggregates, fill_missing
 
     store = Store(args.store_path)
     try:
         stats = fill_missing(store)
+        stats["aggregate"] = fill_aggregates(store)
     finally:
         store.close()
     _log_documents(args.store_path, "fill", "*",

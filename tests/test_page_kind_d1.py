@@ -272,11 +272,11 @@ def test_control_pages_d1v1a():
 
 
 def test_store_migration_adds_page_kind(tmp_path):
-    """Схема v8: колонка page_kind, чтение/запись, bulk-запись."""
+    """Схема v9: колонка page_kind, чтение/запись, bulk-запись."""
     store = Store(str(tmp_path / "graph.db"))
     try:
-        assert SCHEMA_VERSION == 8
-        assert store.get_meta("schema_version") == "8"
+        assert SCHEMA_VERSION == 9
+        assert store.get_meta("schema_version") == "9"
         columns = {row[1] for row in store._connection.execute(
             "PRAGMA table_info(pages)")}
         assert "page_kind" in columns
@@ -295,7 +295,7 @@ def test_store_migration_adds_page_kind(tmp_path):
 
 
 def test_migration_v7_to_v8_keeps_rows(tmp_path):
-    """Аддитивная миграция 7→8: версия поднята, строки на месте."""
+    """Аддитивная миграция 7→9: версия поднята, строки на месте."""
     database = tmp_path / "old.db"
     connection = sqlite3.connect(str(database))
     connection.executescript(
@@ -320,7 +320,7 @@ def test_migration_v7_to_v8_keeps_rows(tmp_path):
     connection.close()
     store = Store(str(database))
     try:
-        assert store.get_meta("schema_version") == "8"
+        assert store.get_meta("schema_version") == "9"
         assert store.page_text("d.pdf", 1) == "текст листа"
         assert store.page_kind("d.pdf", 1) == ""
         assert store._connection.execute(
