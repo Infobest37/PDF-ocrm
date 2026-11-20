@@ -57,8 +57,13 @@ class Session:
         варианта (дубли в теме не плодятся; у варианта без ``query_terms``
         — его ярлык). Свободный текст дописывается как есть; «Не то:»
         начинает новую тему без слияния.
+
+        К-21: хвост ``ask_engine`` (шаг «выбор книги двигателя») тему не
+        дополняет — книга уходит в поиск фильтром :meth:`pending_engine`,
+        иначе запросом становился бы сам ответ-код.
         """
-        if not self.turns or self.turns[-1].outcome != "clarify":
+        if not self.turns or self.turns[-1].outcome not in (
+                "clarify", "ask_engine"):
             return question
         last = self.turns[-1]
         reply = question.strip()
@@ -68,6 +73,11 @@ class Session:
                    if reply == str(option.get("id", ""))]
         if not matched:
             return f"{last.question} {reply}"
+        # К-21: вариант-книга двигателя тему не дополняет. Имя книги идёт
+        # в фильтр (:meth:`pending_engine`): добавка слова «ТВ3-117» меняет
+        # семантический поиск, и лист-техкарта выпадает из топа.
+        if matched[0].get("engine"):
+            return last.question
         parts = [last.question]
         terms = [str(term).strip()
                  for term in matched[0].get("query_terms", [])]
@@ -80,6 +90,21 @@ class Session:
             if label and label.casefold() not in last.question.casefold():
                 parts.append(label)
         return " ".join(parts)
+
+    def pending_engine(self, question: str) -> str:
+        """Книга двигателя, выбранная ответом на шаг К-21; ``""`` — шага нет.
+
+        Читается на той же реплике, что снимает ожидание вариантов
+        :meth:`refine`. Хвост сессии — не ``ask_engine`` или ответ не
+        совпал ни с одним вариантом — пустая строка.
+        """
+        if not self.turns or self.turns[-1].outcome != "ask_engine":
+            return ""
+        reply = question.strip()
+        for option in self.turns[-1].options:
+            if reply == str(option.get("id", "")):
+                return str(option.get("engine", "") or "")
+        return ""
 
     def record(self, question: str, outcome: str, reason: str = "",
                options: list[dict] | None = None) -> None:

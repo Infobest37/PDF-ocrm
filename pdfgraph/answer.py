@@ -78,6 +78,11 @@ class Answer:
     refusal: bool = False
     reason: str = ""
     clarification: dict | None = None
+    #: К-21: вопрос-процедура про двигатель без имени книги — вместо ответа
+    #: шаг выбора книги («decision»/«question»/«options»). Цитат и листов
+    #: на этом шаге нет; ``clarification`` не заполняется: это отдельный
+    #: исход, а не уточнение Ф1.4.
+    engine_choice: dict | None = None
     neighbors: list[dict] = field(default_factory=list)
     techcard_missing: list[str] = field(default_factory=list)
     techcard_more: int = 0
@@ -1165,6 +1170,153 @@ def without_foreign_aggregate(store: Store, question: str,
     return own
 
 
+# --- К-21: выбор книги двигателя до ответа ----------------------------------
+
+#: Текст шага выбора книги (решение владельца 20.11.2026).
+ENGINE_CHOICE_QUESTION = "Уточните двигатель: {books}"
+#: Порядок книг в шаге выбора; берутся только присутствующие в базе.
+ENGINE_CHOICE_BOOKS = ("ТВ3-117", "АИ-9В", "SAFIR")
+#: Сколько верхних фрагментов просматривает подъём техкарты (К-21, А).
+ENGINE_CHOICE_SCAN = 10
+#: Сколько общих основ вопроса и названия работы достаточно для подъёма.
+WORK_TITLE_MIN_SHARED = 2
+#: Имя двигателя в вопросе отменяет шаг выбора книги.
+_ENGINE_NAME_WORDS = re.compile(r"тв3|тв-3|аи-?9|safir|сафир", re.IGNORECASE)
+#: Поле техкарты с названием работы — признак листа-процедуры.
+_WORK_TITLE_MARKER = "наименование работы"
+#: Слова вопроса, которые не считаются основой названия работы.
+_STEM_STOP = frozenset({"какой", "какая", "какое", "какие", "каков",
+                        "должен", "должна", "должно", "можно", "нужно",
+                        "надо", "этого", "этой", "этом", "чтобы"})
+
+
+def engine_books(store: Store) -> list[str]:
+    """Книги-кандидаты шага выбора: только те, что есть в базе.
+
+    Признак агрегата читается из ``documents.aggregate`` (К-19). База без
+    колонки или без книг даёт пустой список — шаг выбора не включается.
+    """
+    aggregates = _aggregate_by_document(store)
+    present = {value for value in aggregates.values() if value}
+    return [book for book in ENGINE_CHOICE_BOOKS if book in present]
+
+
+def engine_choice(store: Store, question: str) -> dict | None:
+    """К-21: шаг выбора книги для вопроса-процедуры про двигатель.
+
+    Условия (решение владельца 20.11.2026): интент вопроса — процедура,
+    в вопросе есть слово «двигатель» и нет имени двигателя (ТВ3-117, ТВ3,
+    АИ-9, Safir), в базе не меньше двух книг-кандидатов. Гейты конкретики
+    падать не обязаны: шаг стоит до их вердикта.
+
+    Возвращает поля исхода (``decision``/``question``/``options``) или
+    ``None`` — тогда путь ответа прежний. Цитат, листов и ``score`` шаг
+    не содержит.
+    """
+    if question_intent(question) != "процедура":
+        return None
+    if not _ENGINE_WORDS.search(question):
+        return None
+    if _ENGINE_NAME_WORDS.search(question):
+        return None
+    books = engine_books(store)
+    if len(books) < 2:
+        return None
+    options = [
+        {
+            "id": str(position),
+            "label": book,
+            "engine": book,
+            "fragment_ids": [],
+            "query_terms": [book],
+        }
+        for position, book in enumerate(books, start=1)
+    ]
+    return {
+        "decision": "ask_engine",
+        "question": ENGINE_CHOICE_QUESTION.format(books=" / ".join(books)),
+        "reason": "книга двигателя не названа",
+        "options": options,
+    }
+
+
+def filter_by_engine(store: Store, engine: str,
+                     fragments: list[Fragment]) -> list[Fragment]:
+    """Оставить листы выбранной книги и книги без признака агрегата.
+
+    Книги без признака (РТЭ вертолёта, дополнения, регламенты, каталоги)
+    остаются: они не про чужой двигатель. Порядок и ``score`` прежние.
+    """
+    aggregates = _aggregate_by_document(store)
+    return [fragment for fragment in fragments
+            if (aggregates.get(fragment.document) or "") in ("", engine)]
+
+
+def _question_stems(question: str) -> list[str]:
+    """Основы слов вопроса для сверки с названием работы (первые 6 букв)."""
+    words = re.findall(r"[а-яёa-z0-9\-]{4,}",
+                       (question or "").lower().replace("ё", "е"))
+    return sorted({word[:6] for word in words if word not in _STEM_STOP})
+
+
+def named_engine(question: str) -> str | None:
+    """Книга двигателя, названная в вопросе словами; ``None`` — не названа.
+
+    После шага выбора книги (К-21) имя двигателя уже стоит в запросе —
+    по нему и фильтруется выдача этой же функцией.
+    """
+    lowered = (question or "").lower().replace("ё", "е")
+    if re.search(r"тв3|тв-3", lowered):
+        return "ТВ3-117"
+    if re.search(r"аи-?9", lowered):
+        return "АИ-9В"
+    if re.search(r"safir|сафир", lowered):
+        return "SAFIR"
+    return None
+
+
+def prefer_work_title(store: Store, question: str,
+                      fragments: list[Fragment]) -> list[Fragment]:
+    """Поднять лист-техкарту с совпадением названия работы (К-21, А).
+
+    Среди верхних :data:`ENGINE_CHOICE_SCAN` фрагментов ищется лист типа
+    ``techcard`` с полем «Наименование работы», у которого больше всего
+    общих с вопросом основ; при не меньше :data:`WORK_TITLE_MIN_SHARED`
+    общих основ лист становится первым. Меняется только порядок: состав
+    выдачи, ``snippet`` и ``score`` не затрагиваются, поэтому цитаты и
+    :func:`pdfgraph.verify.verify_citations` работают как раньше.
+    """
+    listed = list(fragments)
+    scan = listed[:ENGINE_CHOICE_SCAN]
+    stems = _question_stems(question)
+    if len(scan) < 2 or not stems:
+        return listed
+    best_index = -1
+    best_shared = 0
+    for index, fragment in enumerate(scan):
+        try:
+            kind = store.page_kind(fragment.document, fragment.page)
+            text = store.page_text(fragment.document, fragment.page) or ""
+        except (sqlite3.Error, TypeError, ValueError, AttributeError) as error:
+            logger.warning("work title: лист %s:%s недоступен: %s",
+                           getattr(fragment, "document", ""),
+                           getattr(fragment, "page", ""), error)
+            continue
+        if kind != "techcard":
+            continue
+        lowered = text.lower().replace("ё", "е")
+        if _WORK_TITLE_MARKER not in lowered:
+            continue
+        shared = sum(1 for stem in stems if stem in lowered)
+        if shared > best_shared:
+            best_index, best_shared = index, shared
+    if best_index < 0 or best_shared < WORK_TITLE_MIN_SHARED:
+        return listed
+    promoted = listed[:]
+    promoted.insert(0, promoted.pop(best_index))
+    return promoted
+
+
 def _build_answer_core(
     store: Store,
     question: str,
@@ -1175,6 +1327,7 @@ def _build_answer_core(
     use_synthesis: bool = False,
     llm_settings=None,
     search_mode: str | None = None,
+    engine: str | None = None,
 ) -> Answer:
     """Retrieve evidence and construct an answer, refusing unsupported queries.
 
@@ -1188,6 +1341,12 @@ def _build_answer_core(
     ``llm_settings`` and ``use_synthesis``, the answer is synthesized from the
     retrieved fragments and each citation's exact snippet is verified. The
     ``min_score`` threshold and existing positional arguments are unchanged.
+
+    ``engine`` (К-21) — книга двигателя, выбранная на шаге ``ask_engine``:
+    выдача сужается до её листов и книг без признака агрегата, а лист-
+    техкарта с совпадением названия работы поднимается в лидеры. Без
+    ``engine`` и без имени двигателя в вопросе вопрос-процедура получает
+    исход ``ask_engine`` (поле ``engine_choice``) вместо ответа.
 
     ``search_mode`` переопределяет режим гибридного поиска из
     ``PDFGRAPH_SEARCH_MODE`` (:func:`pdfgraph.query.effective_search_mode`):
@@ -1257,6 +1416,21 @@ def _build_answer_core(
     logger.debug("question=%r mode=%s -> %d fragments, best_score=%.4f "
                  "(min_score=%.3f)", question, mode, len(fragments),
                  best_score, min_score)
+    # К-21: вопрос-процедура про двигатель без имени книги — отдельный исход
+    # «выбор книги» до вердикта гейтов. Цитат на этом шаге нет; выбранная
+    # книга приходит параметром ``engine`` со следующего запроса.
+    if engine is None and named_engine(question) is None:
+        choice = engine_choice(store, question)
+        if choice is not None:
+            logger.debug("question=%r -> ask_engine (%s)", question,
+                         choice["question"])
+            return Answer(
+                question=question,
+                claims=[],
+                fragments=[],
+                reason=choice["reason"],
+                engine_choice=choice,
+            )
     if not fragments:
         logger.debug("question=%r -> refusal (%s)", question,
                      "нет фрагментов")
@@ -1267,6 +1441,16 @@ def _build_answer_core(
             refusal=True,
             reason="нет подтверждений в документах",
         )
+
+    # К-21: книга двигателя выбрана на прошлом шаге — выдача сужается до
+    # её листов и книг без признака агрегата, а лист-техкарта с совпадением
+    # названия работы идёт первой. Своего не осталось — выдача прежняя:
+    # правило не лишает ответа.
+    if engine is not None:
+        narrowed = filter_by_engine(store, engine, fragments)
+        if narrowed:
+            fragments = narrowed
+        fragments = prefer_work_title(store, question, fragments)
 
     # Ф1.3б + Ф1.4: гейты отказа по конкретике и третий исход — уточняющий
     # вопрос. Отказ остаётся для чужой техники, провала aircraft_type и
@@ -1304,6 +1488,10 @@ def _build_answer_core(
     # и verify_citations работали с тем же лидером.
     if outcome.decision == "answer" and outcome.fragments:
         fragments = list(outcome.fragments)
+        # К-21: гейты могли переставить выдачу — техкарта с совпадением
+        # названия работы возвращается в лидеры, claim и цитаты берут её.
+        if engine is not None:
+            fragments = prefer_work_title(store, question, fragments)
 
     if synthesis_enabled:
         from pdfgraph.rag_fusion import classify_answerability
@@ -1451,6 +1639,7 @@ def build_answer(
     use_synthesis: bool = False,
     llm_settings=None,
     search_mode: str | None = None,
+    engine: str | None = None,
 ) -> Answer:
     """Retrieve evidence and construct an answer, refusing unsupported queries.
 
@@ -1465,11 +1654,15 @@ def build_answer(
     """
     answer = _build_answer_core(
         store, question, aircraft_type, answerer, min_score,
-        use_rag_fusion, use_synthesis, llm_settings, search_mode)
+        use_rag_fusion, use_synthesis, llm_settings, search_mode, engine)
     # Д1б: интент вопроса ↔ тип листа — поверх готовой выдачи. Существующие
     # отказ и уточнение (гейты Ф1.3б/Ф1.4) не переопределяются; поиск,
     # веса и проверка цитат не затрагиваются.
-    if not answer.refusal and not answer.clarification:
+    # К-21: шаг выбора книги цитат не несёт — вердикты поверх пустой
+    # выдачи (тип листа, применимость, норма параметра) к нему не
+    # применяются, иначе выбор книги стал бы отказом.
+    if answer.engine_choice is None and not answer.refusal \
+            and not answer.clarification:
         page_outcome = page_kind_verdict(store, question, answer.fragments)
         if page_outcome.decision == "refuse":
             answer = Answer(question=question, claims=[],

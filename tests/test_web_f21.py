@@ -211,6 +211,90 @@ def test_new_dialog_button_resets_session(tmp_path):
     assert "removeItem(SESSION_KEY)" in app_js
 
 
+# --- К-21: шаг выбора книги двигателя ----------------------------------------
+
+BOOK_OPTIONS = [
+    {"id": "1", "label": "ТВ3-117", "engine": "ТВ3-117",
+     "fragment_ids": [], "query_terms": ["ТВ3-117"]},
+    {"id": "2", "label": "АИ-9В", "engine": "АИ-9В",
+     "fragment_ids": [], "query_terms": ["АИ-9В"]},
+]
+
+
+def _fake_engine_answer(question: str) -> Answer:
+    """Ответ веба на шаге «выбор книги двигателя» (цитат нет)."""
+    return Answer(
+        question=question, claims=[], fragments=[],
+        engine_choice={
+            "decision": "ask_engine",
+            "question": "Уточните двигатель: ТВ3-117 / АИ-9В",
+            "reason": "книга двигателя не названа",
+            "options": [dict(option) for option in BOOK_OPTIONS],
+        })
+
+
+def test_ask_engine_choice_status_code_3_and_book_in_filter(tmp_path,
+                                                            monkeypatch):
+    """К-21: шаг выбора книги — исход ask_engine, цитат нет, книга в фильтр.
+
+    Штатная цепочка подменена, чтобы увидеть параметр ``engine``: веб
+    передаёт его только ей, а подставленному ``ask_fn`` — нет (иначе
+    трёхаргументные заглушки прежних тестов падают).
+    """
+    import pdfgraph.web.app as web_app
+
+    seen: list[str] = []
+
+    def fake_ask(_store, question, _aircraft_type, engine=None):
+        seen.append(engine or "")
+        if engine:
+            return Answer(question=question, claims=[], fragments=[])
+        return _fake_engine_answer(question)
+
+    monkeypatch.setattr(web_app, "_production_ask", fake_ask)
+    monkeypatch.setattr(web_app, "_PRODUCTION_ASK", fake_ask)
+    client, _ = make_client(tmp_path)  # ask_fn=None — производственная цепочка
+    question = "порядок регулировки давления масла в двигателе"
+
+    first = client.post("/api/ask", json={"question": question}).json()
+    assert first["status"] == "ask_engine"
+    assert first["exit_code"] == 3
+    assert first["engine_choice"]["question"] == (
+        "Уточните двигатель: ТВ3-117 / АИ-9В")
+    assert [option["label"] for option in first["options"]] == [
+        "ТВ3-117", "АИ-9В"]
+    # Шаг выбора — не ответ: цитат и пунктов нет.
+    assert first["citations"] == []
+    assert first["claims"] == []
+    assert "clarify" not in first
+
+    second = client.post("/api/ask", json={
+        "question": "1", "session_id": first["session_id"],
+        "selected_option": "1"}).json()
+    # Книга ушла фильтром, текст вопроса не изменился.
+    assert seen == ["", "ТВ3-117"]
+    assert second["status"] == "answer"
+    assert second["exit_code"] == 0
+    assert second["engine_choice"] is None
+
+
+def test_ask_engine_choice_logged_with_own_outcome(tmp_path, monkeypatch):
+    """К-21: в web.log исход шага — ``ask_engine``, не ``answer``."""
+    import pdfgraph.web.app as web_app
+
+    def fake_ask(_store, question, _aircraft_type, engine=None):
+        return _fake_engine_answer(question)
+
+    monkeypatch.setattr(web_app, "_production_ask", fake_ask)
+    monkeypatch.setattr(web_app, "_PRODUCTION_ASK", fake_ask)
+    client, store_path = make_client(tmp_path)
+    payload = client.post("/api/ask", json={"question": "масло в двигателе"}).json()
+    assert payload["status"] == "ask_engine"
+    log_text = (Path(store_path).with_name("web.log")
+                .read_text(encoding="utf-8"))
+    assert "outcome=ask_engine" in log_text
+
+
 # --- /doc/…/page/N ------------------------------------------------------------
 
 

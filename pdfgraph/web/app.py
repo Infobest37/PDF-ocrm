@@ -113,9 +113,19 @@ class FeedbackRequest(BaseModel):
 
 
 def _production_ask(store: Store, question: str,
-                    aircraft_type: str | None) -> Answer:
-    """Штатная цепочка — единственный источник ответа (Ф2.1, п. 4)."""
-    return build_answer(store, question, aircraft_type)
+                    aircraft_type: str | None,
+                    engine: str | None = None) -> Answer:
+    """Штатная цепочка — единственный источник ответа (Ф2.1, п. 4).
+
+    К-21: ``engine`` — книга двигателя, выбранная на шаге ``ask_engine``;
+    она сужает выдачу фильтром, а не дописывается в текст вопроса.
+    """
+    return build_answer(store, question, aircraft_type, engine=engine)
+
+
+#: Ссылка на штатную цепочку до подмены в тестах: по ней веб отличает
+#: настоящий ответ от подставленного ``ask_fn`` и не передаёт ему ``engine``.
+_PRODUCTION_ASK = _production_ask
 
 
 def _log_web(store_path: str, outcome: str, question: str) -> None:
@@ -196,7 +206,13 @@ def _citation_rows(answer: Answer, store: Store) -> list[dict]:
 
 
 def _status_and_code(answer: Answer) -> tuple[str, int]:
-    """Три исхода карточки: answer / refusal / clarify и код 0/1/3."""
+    """Исходы карточки: answer / refusal / clarify / ask_engine, коды 0/1/3.
+
+    К-21: ``ask_engine`` — отдельный исход (выбор книги двигателя); код 3
+    как у уточнения: ответа с цитатами на этом шаге нет.
+    """
+    if getattr(answer, "engine_choice", None) and not answer.refusal:
+        return "ask_engine", 3
     if answer.clarification and not answer.refusal:
         return "clarify", 3
     if answer.refusal:
@@ -290,12 +306,16 @@ def create_app(store_path: str, pdf_dir: str | None = None,
             session_id = body.session_id or uuid4().hex
             conversation = sessions.setdefault(session_id, Conversation())
             query = body.question
+            engine = ""
             if body.selected_option:
                 conversation.add_user(body.selected_option)
                 resolved = conversation.resolve_clarification_reply(
                     body.selected_option)
                 if resolved is not None:
                     query = resolved["query"]
+                    # К-21: книга двигателя уходит фильтром, а не словом
+                    # в запросе (см. pdfgraph.conversation).
+                    engine = str(resolved.get("engine", "") or "")
                 else:
                     # К-1: сессии нет (перезапуск сервера, чужая вкладка) —
                     # по одному ярлыку кнопки не ищем. Ответ — «Сессия
@@ -305,7 +325,10 @@ def create_app(store_path: str, pdf_dir: str | None = None,
                 conversation.begin_question(query)
             answer = (Answer(question=query, claims=[], fragments=[],
                              refusal=True, reason=SESSION_LOST_REASON)
-                      if session_lost else ask(store, query, aircraft_type))
+                      if session_lost
+                      else (ask(store, query, aircraft_type, engine)
+                            if engine and ask is _PRODUCTION_ASK
+                            else ask(store, query, aircraft_type)))
             checks_ok = all(check.ok for check in
                             verify_citations(answer, store))
             citations = _citation_rows(answer, store)
@@ -319,6 +342,15 @@ def create_app(store_path: str, pdf_dir: str | None = None,
                 conversation.add_clarification(
                     answer.clarification.get("question", ""),
                     options=options, fragments=answer.fragments)
+            elif getattr(answer, "engine_choice", None) and not answer.refusal:
+                # К-21: шаг выбора книги двигателя. Варианты тоже уходят в
+                # сессию уточнений — клиент присылает выбранный id тем же
+                # полем selected_option. Цитат у вариантов нет.
+                options = [dict(option) for option
+                           in answer.engine_choice.get("options", [])]
+                conversation.add_clarification(
+                    str(answer.engine_choice.get("question", "")),
+                    options=options, fragments=[])
             payload = {
                 "status": status,
                 "exit_code": exit_code,
@@ -370,6 +402,12 @@ def create_app(store_path: str, pdf_dir: str | None = None,
                           if is_explain_question(answer.question)
                           else value_display(store, answer))),
                 "options": options,
+                # К-21: текст шага выбора книги двигателя (цитат нет);
+                # None — обычный ответ.
+                "engine_choice": (
+                    {"question": str(answer.engine_choice.get("question", ""))}
+                    if getattr(answer, "engine_choice", None)
+                    and not answer.refusal else None),
             }
         finally:
             store.close()

@@ -244,6 +244,9 @@ const FEEDBACK_LABELS = {
   answer: "Это не то",
   refusal: "Ответ в документах есть",
   clarify: "Вопрос был понятен",
+  /* К-21: на шаге выбора книги ответа ещё не было — жалуются на неверную
+     книгу или на сам вопрос. */
+  ask_engine: "Книга или вопрос не те",
 };
 
 function feedbackNode(question, payload) {
@@ -292,16 +295,23 @@ function appendTechcardMore(message, more) {
   if (more) message.append(el("p", "neighbors", `Ещё ${more} карт раздела`));
 }
 
+/* К-21: шаг выбора книги двигателя приходит тем же исходом «уточнение»
+   (status: ask_engine); текст шага — из payload.engine_choice.question,
+   у варианта-книги нет документа и листа. */
 function renderClarify(message, payload) {
   const box = el("div", "clarify");
-  box.append(el("p", null, "Требуется уточнение"));
+  const choice = payload.engine_choice;
+  box.append(el("p", null,
+    (choice && choice.question) || "Требуется уточнение"));
   const options = el("div", "options");
   for (const option of payload.options || []) {
     const button = el("button", "option");
     button.append(el("span", null, `${option.id} — ${option.label}`));
-    const doc = el("span", "option-doc",
-      `${option.document || "—"} · раздел ${option.page ?? "—"}`);
-    button.append(doc);
+    if (option.document || option.page !== undefined) {
+      const doc = el("span", "option-doc",
+        `${option.document || "—"} · раздел ${option.page ?? "—"}`);
+      button.append(doc);
+    }
     // Ф1.26: выбор варианта уходит с session_id и selected_option —
     // сервер резолвит выбор и ищет дальше (без цикла уточнений).
     button.addEventListener("click",

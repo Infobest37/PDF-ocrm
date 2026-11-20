@@ -716,7 +716,9 @@ def test_build_answer_signature_keeps_min_score_and_appends_synthesis_options():
     assert params[6].name == "use_synthesis" and params[6].default is False
     assert params[7].name == "llm_settings" and params[7].default is None
     assert params[8].name == "search_mode" and params[8].default is None
-    assert len(names) == 9
+    # К-21: книга двигателя — последний параметр, по умолчанию не задана.
+    assert params[9].name == "engine" and params[9].default is None
+    assert len(names) == 10
 
 
 def test_build_answer_true_routes_to_rag_search(fx_store, monkeypatch):

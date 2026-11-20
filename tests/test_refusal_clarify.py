@@ -555,6 +555,32 @@ def test_session_refine_skips_merge_after_answer(tmp_path):
     assert session.refine("новый вопрос") == "новый вопрос"
 
 
+def test_session_engine_choice_keeps_topic_and_fills_engine(tmp_path):
+    """К-21: ответ-код на шаге выбора книги не дополняет тему вопроса.
+
+    Иначе слово «ТВ3-117» попадает в запрос и меняет семантический поиск;
+    книга обязана уходить в фильтр (:meth:`Session.pending_engine`).
+    """
+    session = load_context(str(tmp_path / "graph.db"), "d1")
+    session.record(
+        "порядок регулировки давления масла в двигателе", "ask_engine",
+        options=[
+            {"id": "1", "label": "ТВ3-117", "engine": "ТВ3-117",
+             "fragment_ids": [], "query_terms": ["ТВ3-117"]},
+            {"id": "2", "label": "АИ-9В", "engine": "АИ-9В",
+             "fragment_ids": [], "query_terms": ["АИ-9В"]},
+        ])
+    assert session.pending_engine("1") == "ТВ3-117"
+    assert session.pending_engine("2") == "АИ-9В"
+    assert session.pending_engine("свободный текст") == ""
+    assert session.refine("1") == (
+        "порядок регулировки давления масла в двигателе")
+    # Шаг выбора книги — не уточнение: лимит двух уточнений не тратится.
+    assert not session.clarify_limit_reached()
+    session.record("ответ по книге", "answer")
+    assert session.pending_engine("1") == ""
+
+
 def test_session_clarify_limit_two_in_a_row(tmp_path):
     session = load_context(str(tmp_path / "graph.db"), "d1")
     session.record("первый", "clarify")
@@ -631,6 +657,87 @@ def test_cli_clarify_exit_code_3_json_and_text(db_store, monkeypatch, capsys):
     assert "Требуется уточнение" in out
     assert "1 — РЭ — Маслосистема двигателя" in out
     assert "2 — АТО — Регламент" in out
+
+
+def _fake_engine_choice(_store, _question) -> dict:
+    """Стабильный шаг выбора книги для контракта CLI (К-21)."""
+    return {
+        "decision": "ask_engine",
+        "question": "Уточните двигатель: ТВ3-117 / АИ-9В",
+        "reason": "книга двигателя не названа",
+        "options": [
+            {"id": "1", "label": "ТВ3-117", "engine": "ТВ3-117",
+             "fragment_ids": [], "query_terms": ["ТВ3-117"]},
+            {"id": "2", "label": "АИ-9В", "engine": "АИ-9В",
+             "fragment_ids": [], "query_terms": ["АИ-9В"]},
+        ],
+    }
+
+
+def test_cli_engine_choice_code_3_and_engine_filter(db_store, monkeypatch,
+                                                   capsys):
+    """К-21: шаг выбора книги — код 3, книга уходит в поиск фильтром.
+
+    ``build_answer`` подменён: вопрос о книге задаётся до поиска, поэтому
+    ответ-код «1» обязан прийти с ``engine="ТВ3-117"`` и с прежней темой
+    вопроса — без дописанного слова «ТВ3-117» в запросе.
+    """
+    from pdfgraph.answer import Answer
+
+    calls: list[tuple[str, str | None]] = []
+
+    def fake_build(_store, question, _aircraft_type=None, **kwargs):
+        # Как в build_answer: шаг выбора книги включается только когда
+        # книга НЕ задана (None), а не когда она пустая строка.
+        engine = kwargs.get("engine")
+        calls.append((question, engine))
+        if engine is not None:
+            return Answer(question=question, claims=[], fragments=[])
+        return Answer(question=question, claims=[], fragments=[],
+                      engine_choice=_fake_engine_choice(_store, question))
+
+    monkeypatch.setattr(cli, "build_answer", fake_build)
+    question = "порядок регулировки давления масла в двигателе"
+    assert cli.main(["ask", question, "--store", db_store, "--json",
+                     "--search-mode", "lexical",
+                     "--context", "k21"]) == 3
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["refusal"] is False
+    assert payload["engine_choice"]["question"] == (
+        "Уточните двигатель: ТВ3-117 / АИ-9В")
+    assert [option["label"] for option in payload["engine_choice"]["options"]] \
+        == ["ТВ3-117", "АИ-9В"]
+    assert payload.get("clarify") is None
+    # Шаг К-21 не отключён пустой строкой: в поиск ушло «книга не задана».
+    assert calls == [(question, None)]
+
+    cli.main(["ask", "1", "--store", db_store, "--json",
+              "--search-mode", "lexical", "--context", "k21"])
+    capsys.readouterr()
+    assert calls[-1] == (question, "ТВ3-117")
+    session_path = pathlib.Path(db_store).with_name("dialog-k21.json")
+    turns = json.loads(session_path.read_text(encoding="utf-8"))["turns"]
+    assert turns[0]["outcome"] == "ask_engine"
+    assert turns[0]["options"][0]["engine"] == "ТВ3-117"
+    assert "fragment_ids" not in turns[0]["options"][0]
+
+
+def test_cli_engine_choice_text_lists_books(db_store, monkeypatch, capsys):
+    """В текстовом режиме шаг выбора печатает вопрос и книги (код 3)."""
+    from pdfgraph.answer import Answer
+
+    monkeypatch.setattr(
+        cli, "build_answer",
+        lambda _store, question, *_args, **_kwargs: Answer(
+            question=question, claims=[], fragments=[],
+            engine_choice=_fake_engine_choice(_store, question)))
+    rc = cli.main(["ask", "как заменить масло в двигателе?", "--store",
+                   db_store, "--search-mode", "lexical"])
+    out = capsys.readouterr().out
+    assert rc == 3
+    assert "Уточните двигатель: ТВ3-117 / АИ-9В" in out
+    assert "1 — ТВ3-117" in out
+    assert "2 — АИ-9В" in out
 
 
 def test_cli_context_session_file_and_limit(db_store, monkeypatch, capsys):
