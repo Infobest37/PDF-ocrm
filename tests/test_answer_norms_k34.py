@@ -200,6 +200,72 @@ def test_other_node_norm_in_same_book_is_not_answer(tmp_path):
     assert "не про" in verdict, verdict
 
 
+def test_norm_under_table_header_is_found(tmp_path):
+    """Живой вопрос «какое давление масла в главном редукторе» → л.20.
+
+    Было: ответ держался на лидере л.75 («давление масла не ниже 0,5» —
+    норма прогрева), а табличная норма л.20 не поднималась: у строки
+    «Давление масла в редукторе, кгс/см”:» единица стоит в шапке, числа
+    (3,5+0,5 / не менее 0,5 / 25) — в следующих строках, и окно нормы
+    их не видит. После правки лист-шапка поднимается на первое место:
+    норма записана, хотя число и стоит строкой ниже подписи.
+    """
+    store = _make_store(tmp_path, {
+        OTHER: {
+            75: "Параметры работы редуктора на режиме малого газа:\n"
+                "— давление масла не ниже 0,5 кгс/см”.",
+        },
+        VASO: {
+            20: "2.2 Эксплуатационные ограничения:\n"
+                "Давление масла в редукторе, кгс/см²:\n"
+                "— Ha режиме малого газа\n3,5+0,5\nне менее 0,5\n25",
+        },
+    })
+    fragments = _fragments([OTHER, VASO], [75, 20])
+    from pdfgraph.answer import _value_leader_state
+
+    reordered, state, note = _value_leader_state(
+        store, "какое давление масла в главном редукторе", fragments)
+    assert state == "full", (state, note)
+    assert reordered[0].page == 20, reordered[0].page
+
+
+def test_procedure_number_under_header_is_not_norm(tmp_path):
+    """Ловушка: под шапкой число процедуры (затяжка), а не норма.
+
+    Шапка «Давление …, кгс/см²:» тоже попадает под правило, но лист
+    берётся, только если пара «шапка + продолжение» без процедурных
+    маркеров. «Отверните … затяните …» — процедура, лист-нормой не
+    считается, статус «нормы не нашёл» остаётся.
+    """
+    from pdfgraph.answer import _value_leader_state
+
+    store = _make_store(tmp_path, {
+        OTHER: {75: "давление масла контролируется по прибору"},
+        VASO: {20: "Давление масла в редукторе, кгс/см²:\n"
+                   "проверьте показания и отверните пробку"},
+    })
+    fragments = _fragments([OTHER, VASO], [75, 20])
+    _reordered, state, note = _value_leader_state(
+        store, "какое давление масла в главном редукторе", fragments)
+    assert state == "mention", (state, note)
+
+
+def test_header_without_number_keeps_mention(tmp_path):
+    """Ловушка: шапка есть, числа нет рядом — значение не засчитывается."""
+    from pdfgraph.answer import _value_leader_state
+
+    store = _make_store(tmp_path, {
+        OTHER: {75: "давление масла контролируется по прибору"},
+        VASO: {20: "Давление масла в редукторе, кгс/см²:\n"
+                   "см. таблицу режимов"},
+    })
+    fragments = _fragments([OTHER, VASO], [75, 20])
+    _reordered, state, note = _value_leader_state(
+        store, "какое давление масла в главном редукторе", fragments)
+    assert state == "mention", (state, note)
+
+
 def test_no_norm_anywhere_keeps_refusal(tmp_path):
     """Ловушка B4: нормы нет нигде, слово вопроса есть — отказ остаётся."""
     store = _make_store(tmp_path, {VASO: {

@@ -32,7 +32,9 @@ from pdfgraph.query import (
     vector_search,
 )
 from pdfgraph.techcard_card import TechCard, collect_techcards
+from pdfgraph.norms import _PROC_WINDOW_RE
 from pdfgraph.store import Store
+from pdfgraph.textclean import clean_search_text
 from pdfprepare.normalize import normalize_for_search
 
 #: Stage-2 diagnostics: the question→branch→SQL→count chain is logged in
@@ -94,6 +96,11 @@ class Answer:
     #: температура, …): где искал и что нашлось вместо нормы. Строка,
     #: не цитата — в claims, verify и проверку цитат не попадает.
     param_norm_missing: str = ""
+    #: К-34: дословная строка шапки таблицы, под которой стоят числа нормы
+    #: («Давление масла в редукторе, кгс/см²:»). Строка-ссылка на место
+    #: нормы, не цитата: в claims и verify не попадает; нужна, чтобы ответ
+    #: начинался с нормы, а не с процедуры листа.
+    param_norm_hint: str = ""
     #: Ф1.29: состояние ответа по вопросу-значению — «full» (лидер
     #: имеет валидное окно нормы: был первым или поднят в топ),
     #: «mention» (валидного окна нет ни у кого из топ-10: лидер —
@@ -557,6 +564,139 @@ MENTION_NOTE_TEMPLATE = ("Найден лист с упоминанием {what}
                          "но числовое значение на нём не указано")
 
 
+#: К-34 (шапка таблицы): строка подписи параметра заканчивается двоеточием
+#: («Давление масла в редукторе, кгс/см²:»), а числа нормы стоят в
+#: следующих строках — окно нормы Ф1.29 их не видит.
+_TABLE_HEADER_TAIL_RE = re.compile(r":\s*$")
+#: Единица измерения внутри шапки, перед двоеточием («…, кгс/см2:»).
+_TABLE_HEADER_UNIT_RE = re.compile(
+    r"кгс/см|кг/см|кгс\s*·\s*м|н\s*·\s*м|мпа|кпа|ата|кгс\b|мм\b|°c|%")
+#: Сколько строк после шапки просматривать на число нормы.
+TABLE_HEADER_LOOKAHEAD = 3
+#: Наибольшая длина шапки таблицы (длиннее — это абзац, не шапка).
+TABLE_HEADER_MAX = 140
+#: Порог срабатывания сигнализации / граница запуска в строке —
+#: не рабочая норма (живые случаи: e35 «при снижении в
+#: маслосистеме избыточного давления до величины 2,5 кгс/см²» —
+#: л.102 РЭ Д-1263 ч.3; p17 «запуск всу … при температуре масла
+#: в маслобаке выше минус 40°c» — л.32 SafirPG).
+_THRESHOLD_RE = re.compile(
+    r"сигнал|срабатыва|снижени|повышени|уменьшени|увеличени|минус")
+#: К-34: «параметры работы …», «проверка параметров …» — описание
+#: процедуры, а не рабочая норма. Живой случай: л.75 «Параметры работы
+#: редуктора на режиме малого газа: — давление масла не ниже 0,5
+#: кгс/см²» — это норма ПРОГРЕВА при запуске, а не давление на режимах.
+_PROC_NOTE_RE = re.compile(r"параметр\w*\s+(?:работ|проверк|контрол)")
+#: К-34: подпись «… работы … на режиме» (л.75 «Параметры работы
+#: редуктора на режиме малого газа») — описание режима, не таблица
+#: эксплуатационных ограничений.
+_WORK_NOTE_RE = re.compile(r"абот\w* \w+ на режиме")
+
+
+def _norm_sentences(text: str) -> list[str]:
+    """Предложения: сквозной текст, точка/точка с запятой — граница.
+
+    Строки таблиц режут норму на куски («Давление масла в редукторе,
+    кгс/см”:» / «не менее 0,5»), поэтому продолжение шапки проверяется
+    предложениями, а не строкой целиком (К-34).
+    """
+    flat = " ".join(text.lower().split())
+    return [part.strip() for part in re.split(r"(?<=[.;])\s+", flat)
+            if part.strip()]
+
+
+def text_lines(text: str) -> list[str]:
+    """Строки листа, сохранённые после чистки текста.
+
+    Ф1.11 схлопывает все пробельные последовательности, включая переводы
+    строк: у очищенного текста строк нет. Для правил, которые ищут шапку
+    таблицы и её продолжение, переводы строк восстанавливаются по
+    дословному тексту листа (К-34).
+    """
+    cleaned = clean_search_text(text)
+    raw_lines = text.splitlines()
+    if len(cleaned.splitlines()) >= len(raw_lines):
+        return cleaned.splitlines()
+    parts = cleaned.split(" ")
+    lines: list[str] = []
+    position = 0
+    for raw in raw_lines:
+        count = len(raw.split())
+        if count <= 0:
+            continue
+        lines.append(" ".join(parts[position:position + count]))
+        position += count
+    if position < len(parts):
+        lines.append(" ".join(parts[position:]))
+    return lines or cleaned.splitlines()
+
+
+def _is_table_header_line(line: str) -> bool:
+    """Шапка таблицы: подпись параметра с единицей, строка кончается «:».
+
+    Живой случай (К-34): «Давление масла в редукторе, кгс/см²:», ниже —
+    строки режимов с числами. Шапкой считается только короткая (≤
+    :data:`TABLE_HEADER_MAX`) строка без процедурных маркеров: иначе
+    абзац инструкции с «давление … не ниже … кгс/см²:» стал бы нормой.
+    """
+    return (len(line) <= TABLE_HEADER_MAX
+            and bool(_TABLE_HEADER_TAIL_RE.search(line))
+            and bool(_TABLE_HEADER_UNIT_RE.search(line))
+            and not _PROC_WINDOW_RE.search(line))
+
+
+def _header_index_for(text: str, parameter_stem: str,
+                      object_stems: list[str]) -> int:
+    """Номер строки шапки таблицы с нормой или −1 (К-34).
+
+    Живой случай: л.20 Редуктора ВР-14 РЭ —
+    «Давление масла в редукторе, кгс/см”:», ниже «— Ha режиме малого
+    газа», «3,5+0,5», «не менее 0,5». Окно нормы (:func:`_valid_windows`)
+    числа не видит: единица стоит в шапке, а число строкой ниже.
+    Условия те же, что у табличной нормы: название параметра с границей
+    слова, главный объектный стем вопроса в шапке, нет процедурных и
+    пороговых маркеров в шапке и её продолжении, число — в пределах
+    :data:`TABLE_HEADER_LOOKAHEAD` строк.
+    """
+    if not parameter_stem or not object_stems:
+        return -1
+    param_word_re = re.compile(r"(?:^|[^а-яё])" + re.escape(parameter_stem))
+    lines = [line.strip().lower() for line in text_lines(text)]
+    for index, line in enumerate(lines):
+        if not line or not param_word_re.search(line):
+            continue
+        if not _is_table_header_line(line):
+            continue
+        if object_stems[0] not in line:
+            continue
+        tail = " ".join(part for part in lines[index + 1:
+                                             index + 1 + TABLE_HEADER_LOOKAHEAD]
+                        if part)
+        if _THRESHOLD_RE.search(line) or _THRESHOLD_RE.search(tail):
+            continue
+        #: Шапка и её продолжение одной фразой: маркер процедуры, стоящий
+        #: в шапке или в первых строках под ней, отбрасывает кандидата —
+        #: как и в окне нормы Ф1.29.
+        joined = line + " " + tail
+        if _PROC_WINDOW_RE.search(joined):
+            continue
+        if any(re.search(r"\d", part) for part in _norm_sentences(joined)):
+            return index
+    return -1
+
+
+def _header_hint_for(text: str, parameter_stem: str,
+                     object_stems: list[str]) -> str:
+    """К-34: дословная строка шапки таблицы нормы по тексту листа."""
+    index = _header_index_for(text, parameter_stem, object_stems)
+    if index < 0:
+        return ""
+    raw_lines = text.splitlines()
+    if index < len(raw_lines):
+        return raw_lines[index].strip()
+    return text_lines(text)[index].strip()
+
+
 def _mention_note(question: str, parameter: str) -> str:
     """Честная фраза «mention»: кого упомянули, значения нет.
 
@@ -1000,6 +1140,9 @@ def _value_leader_state(store: Store, question: str,
         for word in objects
     ]
     anchor = parameter_stem
+    #: К-34: те же объектные стемы для правила шапки таблицы.
+    anchor_parameter = parameter_stem
+    question_object_stems = object_stems
     #: Латинские двойники в символьных классах единиц: OCR часто даёт
     #: «+160 °c» с латинской c (0x63), а словарь единиц norms.py знает
     #: только кириллическую «с» — живые случаи p17 (л.38 ТВ3-117) и
@@ -1044,14 +1187,6 @@ def _value_leader_state(store: Store, question: str,
     # Название параметра с границей слова: «противодавления» не
     # считается «давлением» (живой случай e35 — лист 589).
     param_word_re = re.compile(r"(?:^|[^а-яё])" + re.escape(anchor))
-
-    #: Порог срабатывания сигнализации / граница запуска в строке —
-    #: не рабочая норма (живые случаи: e35 «при снижении в
-    #: маслосистеме избыточного давления до величины 2,5 кгс/см²» —
-    #: л.102 РЭ Д-1263 ч.3; p17 «запуск всу … при температуре масла
-    #: в маслобаке выше минус 40°c» — л.32 SafirPG).
-    _THRESHOLD_RE = re.compile(
-        r"сигнал|срабатыва|снижени|повышени|уменьшени|увеличени|минус")
 
     def _tabular_norm(text: str) -> bool:
         """Число с единицей в строке параметра или следующей строке.
@@ -1108,15 +1243,42 @@ def _value_leader_state(store: Store, question: str,
         if substitute_stems and not any(stem in text_norm
                                         for stem in substitute_stems):
             return False
+        #: К-34: подпись «… работы … на режиме» на листе — описание
+        #: процедуры/режима (л.75 «Параметры работы редуктора на режиме
+        #: малого газа: — давление масла не ниже 0,5 кгс/см²»), а не
+        #: таблица эксплуатационных ограничений. Смотрим по листу, а не
+        #: по окну: подпись стоит выше вхождения параметра и в окно −40
+        #: символов не попадает.
+        if _WORK_NOTE_RE.search(text_norm):
+            return False
         for match in re.finditer(re.escape(anchor), text_norm):
             start = max(0, match.start() - WINDOW_BACK)
             end = match.end() + WINDOW_FORWARD
             window_ext = text_norm[start:end + WINDOW_OBJECT_EXT]
             if not primary_stem or primary_stem not in window_ext:
                 continue
-            if unit_re.search(text_norm[start:end]):
+            window = text_norm[start:end]
+            #: К-34: окно с процедурным маркером или подписью «параметры
+            #: работы …» лидером-значением не считается — иначе лист с
+            #: настоящей табличной нормой не поднимается на первое место.
+            if (_PROC_WINDOW_RE.search(window)
+                    or _PROC_NOTE_RE.search(window)
+                    or _WORK_NOTE_RE.search(window)):
+                continue
+            if unit_re.search(window):
                 return True
         return False
+
+    def _leader_note(fragment: Fragment) -> bool:
+        """К-34: на лидере подпись процедуры/режима («Параметры работы …»)."""
+        try:
+            text = store.page_text(fragment.document, fragment.page)
+        except (sqlite3.Error, TypeError, ValueError, AttributeError):
+            return False
+        if not text:
+            return False
+        text_norm = normalize_for_search(clean_search_text(text))
+        return bool(_WORK_NOTE_RE.search(text_norm))
 
     def _windows(fragment: Fragment) -> tuple[bool, bool]:
         """(полное окно нормы, табличная норма) на листе фрагмента."""
@@ -1130,11 +1292,38 @@ def _value_leader_state(store: Store, question: str,
         if substitute_stems and not any(stem in text_norm
                                         for stem in substitute_stems):
             return False, False
+        #: К-34: подпись «… работы … на режиме» на листе — описание
+        #: процедуры/режима (л.75 «Параметры работы редуктора на режиме
+        #: малого газа: — давление масла не ниже 0,5 кгс/см²»), а не
+        #: таблица эксплуатационных ограничений. Смотрим по листу, а не
+        #: по окну: подпись стоит выше вхождения параметра и в окно −40
+        #: символов не попадает.
+        if _WORK_NOTE_RE.search(text_norm):
+            return False, False
         if _valid_windows(text_norm, anchor,
                           [primary_stem] if primary_stem else object_stems,
                           parameter_stem) > 0:
             return True, True
-        return False, _tabular_norm(text)
+        return _header_norm(text), _tabular_norm(text)
+
+    def _header_norm(text: str) -> bool:
+        """К-34: на листе есть шапка таблицы с числами ниже — норма."""
+        return _header_index_for(text, anchor, object_stems) >= 0
+
+    def _header_hint_for(text: str) -> str:
+        """К-34: дословная строка шапки таблицы нормы по тексту листа.
+
+        Строка-ссылка на место нормы: она нужна там, где значение на
+        листе записано подписью («Давление масла в редукторе, кгс/см²:»),
+        а видимая цитата начинается с процедуры. Пустая строка — шапки нет.
+        """
+        index = _header_index_for(text, anchor, object_stems)
+        if index < 0:
+            return ""
+        raw_lines = text.splitlines()
+        if index < len(raw_lines):
+            return raw_lines[index].strip()
+        return text_lines(text)[index].strip()
 
     def _first_with(index: int, position: int) -> int | None:
         """Позиция первого фрагмента с ``windows[position]`` истинным."""
@@ -1146,11 +1335,14 @@ def _value_leader_state(store: Store, question: str,
 
     # Лидер: полное окно, табличная норма или значение у параметра →
     # "full" без перестановки (лидер со значением не трогается).
+    # К-34: у лидера число из процедуры («Параметры работы … на режиме
+    # малого газа» — л.75) лидером со значением не считается: тогда
+    # норма ищется ниже в топ-10 и поднимается на первое место.
     leader_full, leader_tabular = _windows(fragments[0])
-    if leader_full or leader_tabular or _has_value(fragments[0]):
+    leader_value = _has_value(fragments[0]) and not _leader_note(fragments[0])
+    if leader_full or leader_tabular or leader_value:
         return fragments, "full", ""
-    # Перестановка: сначала полный лист нормы, затем табличная норма;
-    # по value-уровню перебора нет (см. докстринг _has_value).
+    # Перестановка: сначала полный лист нормы, затем табличная норма.
     candidate = _first_with(1, 0)
     if candidate is None:
         candidate = _first_with(1, 1)
@@ -1774,6 +1966,64 @@ def _build_answer_core(
     return answer
 
 
+def _question_norms(question: str) -> tuple[str, str, list[str]]:
+    """(параметр, его стем, объектные стемы) вопроса-значения.
+
+    Общие входные данные правил Ф1.29 и К-34: маркер значения, параметр
+    из словаря норм и значимые слова вопроса (кроме параметра и служебных).
+    Пустые значения — вопрос не о значении (или параметра нет в словаре).
+    """
+    from pdfgraph.norms import _PARAMETERS, _stem, is_value_question
+    from pdfgraph.terms import effective_terms_enabled, expand_question
+
+    expanded = ""
+    if effective_terms_enabled():
+        expanded = expand_question(question) or ""
+    ok, parameter, objects = is_value_question(expanded or question)
+    if not ok:
+        return "", "", []
+    parameter_stem = _PARAMETERS.get(parameter, "")
+    object_stems = [
+        (_stem(normalize_for_search(word))
+         if not word.isdigit() and "-" not in word else word)
+        for word in objects
+    ]
+    return parameter, parameter_stem, object_stems
+
+
+def norm_header_hint(store: Store, question: str,
+                     fragments: list[Fragment]) -> str:
+    """К-34: дословная строка шапки таблицы нормы на лидере ответа.
+
+    Публичная обёртка над тем же расчётом, что ведёт лидера в
+    :func:`_value_leader_state`: вопрос-значение с параметром из словаря
+    норм, объектные стемы вопроса, шапка таблицы с единицей и числами в
+    пределах :data:`TABLE_HEADER_LOOKAHEAD` строк. Возвращается только
+    строка шапки (дословно из листа); пустая строка — шапки нет, вопроса
+    о значении нет или лидера нет. В claims и проверку цитат не ходит.
+    """
+    from pdfgraph.norms import _PARAMETERS
+    from pdfgraph.textclean import clean_search_text
+
+    if not fragments:
+        return ""
+    parameter, parameter_stem, object_stems = _question_norms(question)
+    if not parameter_stem or not object_stems:
+        return ""
+    leader = fragments[0]
+    try:
+        text = store.page_text(leader.document, leader.page)
+    except (sqlite3.Error, TypeError, ValueError, AttributeError):
+        return ""
+    if not text:
+        return ""
+    #: Тот же вход, что у перестановки лидера: очищенный и нормализованный
+    #: текст листа; строки сохраняются — шапка ищется по строкам.
+    #: Тот же вход, что у перестановки лидера: очищенный и нормализованный
+    #: текст листа; строки восстанавливает :func:`text_lines`.
+    return _header_hint_for(text, parameter_stem, object_stems)
+
+
 def build_answer(
     store: Store,
     question: str,
@@ -1864,4 +2114,17 @@ def build_answer(
         if leader is not None and answer.claims[0].answer_text is None:
             paragraph, _fallback = lead_paragraph(store, question, leader)
             answer.claims[0].answer_text = paragraph or None
+    # К-34: норма записана подписью таблицы, а цитата начинается с
+    # процедуры листа («После запуска прогрейте редуктор…»). Строка шапки
+    # («Давление масла в редукторе, кгс/см²:») ставится первой строкой
+    # ответа — дословная, из того же листа; Claims.text (цитата для
+    # проверки), порядок листов и отказ не меняются.
+    if not answer.refusal and answer.claims:
+        hint = norm_header_hint(store, question, answer.fragments)
+        if hint:
+            answer.param_norm_hint = hint
+            first = answer.claims[0]
+            current = first.answer_text or ""
+            if hint.lower() not in current.lower():
+                first.answer_text = (hint + "\n" + current).strip()
     return answer
