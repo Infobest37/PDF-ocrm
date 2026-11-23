@@ -25,7 +25,11 @@ logger = logging.getLogger(__name__)
 #: (purpose/techcard/contents/table/list/scheme/blank/other);
 #: аддитивная колонка, существующие строки получают ''; заполнение —
 #: tools/mark_page_kind_d1.py, классификатор — pdfgraph/page_kind.py.
-SCHEMA_VERSION = 8
+#: v9 (карточка К-19, 20.11.2026): documents.aggregate — признак агрегата
+#: у книги (ТВ3-117 / АИ-9В / SAFIR; '' — книга не про двигатель);
+#: аддитивная колонка, заполнение — pdfgraph.documents.fill_aggregates
+#: по явному списку имён файлов.
+SCHEMA_VERSION = 9
 
 
 @dataclasses.dataclass(frozen=True)
@@ -216,6 +220,16 @@ class Store:
                 "ALTER TABLE pages ADD COLUMN is_continuation "
                 "INTEGER NOT NULL DEFAULT 0")
             page_columns.add("is_continuation")
+        # К-19 (миграция 8→9): признак агрегата у книги — documents.aggregate.
+        # Аддитивная колонка без NOT NULL: NULL — признак не задан,
+        # '' — человек проверил и решил, что книга не про двигатель
+        # (пустое значение заполнение не перезаписывает). Заполнение —
+        # pdfgraph/documents.fill_aggregates.
+        document_columns = {row[1] for row in self._connection.execute(
+            "PRAGMA table_info(documents)")}
+        if "aggregate" not in document_columns:
+            self._connection.execute(
+                "ALTER TABLE documents ADD COLUMN aggregate TEXT")
         # Ф1.23а (миграция 6→7): чанковый FTS-индекс для третьего канала
         # поиска. Нарезка та же, что у векторного канала
         # (:func:`pdfgraph.embedding.chunk_page`, 600/120); тело чанка —
@@ -241,6 +255,8 @@ class Store:
                 "SELECT COUNT(*) FROM page_embeddings").fetchone()[0],
             self._connection.execute(
                 "SELECT COUNT(*) FROM chunks_fts").fetchone()[0],
+            self._connection.execute(
+                "SELECT COUNT(*) FROM documents").fetchone()[0],
         )
         self._connection.commit()
         after = (
@@ -249,6 +265,8 @@ class Store:
                 "SELECT COUNT(*) FROM page_embeddings").fetchone()[0],
             self._connection.execute(
                 "SELECT COUNT(*) FROM chunks_fts").fetchone()[0],
+            self._connection.execute(
+                "SELECT COUNT(*) FROM documents").fetchone()[0],
         )
         if before != after:
             raise RuntimeError(
