@@ -452,6 +452,9 @@ def _row_for(question: GoldenQuestion, answer: Answer,
         "top5": top5, "citations": citations,
         "hit": hit, "doc_hit": doc_hit,
         "hit_at_5_with_neighbors": hit_neighbors,
+        # К-21: шаг выбора книги двигателя — отдельный исход, не ответ и
+        # не уточнение: цитат на нём нет, поэтому в hit_at_5 он не входит.
+        "engine_choice": bool(getattr(answer, "engine_choice", None)),
         "neighbors": list(getattr(answer, "neighbors", None) or []),
         "correct_refusal": refusal if question.expect_refusal else None,
         "wrong_refusal": refusal if question.expect_answer else None,
@@ -479,9 +482,14 @@ def _row_behavior(row: dict) -> str:
 def _bucket_metrics(subset: list[dict]) -> dict[str, dict]:
     """Метрики по одной группе (mode или весь набор) со счётчиками n."""
     ready = [row for row in subset if row["status"] == "ready"]
+    # К-21: строки шага «выбор книги двигателя» — отдельный исход: цитат и
+    # листов на шаге нет, поэтому промахом hit_at_5 они не считаются
+    # (иначе правильное поведение на p21/p04 попало бы в misses).
+    engine_rows = [row for row in ready if row.get("engine_choice")]
     answerable = [row for row in ready
                   if _row_behavior(row) in ("answer", "partial")
-                  and row["expected_pages"]]
+                  and row["expected_pages"]
+                  and not row.get("engine_choice")]
     out_of_corpus = [row for row in ready if _row_behavior(row) == "refuse"]
     # Деление отказа (Ф1.3б.1, как на полигоне gates_polygon_f13b.py):
     # «найденные» — правильный лист в топ-5, «промахи» — его не было.
@@ -585,6 +593,9 @@ def render_table(rows: list[dict], metrics: dict[str, dict]) -> str:
         else:
             expectations = "вне корпуса"
         hit = {None: "—", True: "да", False: "нет"}[row["hit"]]
+        if row.get("engine_choice"):
+            # К-21: на шаге выбора книги листа нет — это не промах.
+            hit = "книга"
         ok = sum(1 for item in row["citations"] if item["ok"])
         cited = f"{ok}/{len(row['citations'])}"
         lines.append(
@@ -611,6 +622,11 @@ def render_table(rows: list[dict], metrics: dict[str, dict]) -> str:
             f"{_fmt_share(block['refusal_on_miss']):<14} "
             f"{_fmt_share(block['refusal_false']):<18} "
             f"{_fmt_ms(block['latency_median_ms']):<14}")
+    engine_ids = [row["id"] for row in rows
+                  if row.get("engine_choice") and row["status"] == "ready"]
+    if engine_ids:
+        lines += ["", "Шаг выбора книги двигателя (ask_engine) — не в "
+                      f"hit_at_5, листа на шаге нет: {', '.join(engine_ids)}"]
     todos = [row for row in rows if row["status"] == "todo"]
     if todos:
         lines += ["", f"todo-вопросы ({len(todos)} шт.) — в метриках не "
@@ -641,6 +657,8 @@ def _counts(rows: list[dict]) -> dict[str, int]:
         "expect_answer": behaviors.count("answer") + behaviors.count("partial"),
         "expect_refusal": behaviors.count("refuse"),
         "clarify": behaviors.count("clarify"),
+        # К-21: строки, где вместо ответа был шаг выбора книги двигателя.
+        "ask_engine": sum(1 for row in ready if row.get("engine_choice")),
         "partial_without_refs": sum(
             1 for row in ready
             if _row_behavior(row) == "partial" and not row["expected_pages"]),

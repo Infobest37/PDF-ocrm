@@ -232,6 +232,26 @@ def test_question_mark_alone_triggers(tmp_path):
     assert "искал на листах" in status
 
 
+def test_procedure_question_is_not_norm_question(tmp_path):
+    """«как проверить давление масла в двигателе?» — процедура, не норма.
+
+    Живой прогон 20.11.2026: вопрос-процедура с «?» на конце проходил
+    гейт «?» и получал отказ «нормы не нашёл» вместо ответа по техкарте.
+    """
+    store = _make_store(tmp_path, {40: "давление масла контролируется"})
+    assert param_norm_verdict(
+        store, "как проверить давление масла в двигателе?",
+        [_fragment(40)]) == ""
+
+
+def test_defect_question_is_not_norm_question(tmp_path):
+    """«почему не держит давление масла?» — дефект, канал норм молчит."""
+    store = _make_store(tmp_path, {40: "давление масла контролируется"})
+    assert param_norm_verdict(
+        store, "почему не держит давление масла?",
+        [_fragment(40)]) == ""
+
+
 def test_chему_triggers(tmp_path):
     store = _make_store(tmp_path, {40: "давление масла контролируется"})
     status = param_norm_verdict(

@@ -52,6 +52,34 @@ def test_conversation_resolves_choice_and_enriches_query():
     assert conversation.pending_options == []
 
 
+def test_conversation_engine_choice_keeps_query_and_names_book():
+    """К-21: выбор книги двигателя — фильтр, а не добавка слов в запрос."""
+    from pdfgraph.conversation import Conversation
+
+    conversation = Conversation()
+    conversation.begin_question("порядок регулировки давления масла в двигателе")
+    conversation.add_clarification(
+        "Уточните двигатель: ТВ3-117 / АИ-9В",
+        options=[
+            {"id": "1", "label": "ТВ3-117", "engine": "ТВ3-117",
+             "fragment_ids": [], "query_terms": ["ТВ3-117"]},
+            {"id": "2", "label": "АИ-9В", "engine": "АИ-9В",
+             "fragment_ids": [], "query_terms": ["АИ-9В"]},
+        ], fragments=[])
+
+    result = conversation.resolve_clarification_reply("1")
+
+    assert result["action"] == "select_engine"
+    assert result["engine"] == "ТВ3-117"
+    assert result["query"] == (
+        "порядок регулировки давления масла в двигателе")
+    assert result["fragments"] == []
+    assert conversation.pending_options == []
+    # Новый вопрос начинает новую тему, книга прошлого шага не тянется.
+    conversation.begin_question("давление масла в системе смазки")
+    assert conversation.resolve_clarification_reply("1") is None
+
+
 def test_conversation_refines_query_without_excluding_original_terms():
     from pdfgraph.conversation import Conversation
     from pdfgraph.query import Fragment

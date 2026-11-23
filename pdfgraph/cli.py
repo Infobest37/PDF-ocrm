@@ -275,6 +275,14 @@ def _print_json(answer: Answer, rows: list[dict], verified: bool) -> None:
             "options": [dict(option) for option
                         in answer.clarification.get("options", [])],
         }
+    # К-21: выбор книги двигателя — отдельный исход, не ``clarify``; цитат
+    # на этом шаге нет, в JSON уходит вопрос и нумерованные варианты.
+    if getattr(answer, "engine_choice", None) and not answer.refusal:
+        payload["engine_choice"] = {
+            "question": str(answer.engine_choice.get("question", "")),
+            "options": [dict(option) for option
+                        in answer.engine_choice.get("options", [])],
+        }
     # Ф1.7: окно соседних листов — отдельный список ссылок с подписью;
     # цитатами они не являются, в claims/citations не попадают.
     if getattr(answer, "neighbors", None) and not answer.refusal:
@@ -337,6 +345,13 @@ def _print_text(answer: Answer, rows: list[dict], verified: bool,
         # Ф1.4: уточняющий вопрос вместо отказа — нумерованные варианты.
         print("Требуется уточнение")
         for option in answer.clarification.get("options", []):
+            print(f"  {option.get('id', '?')} — {option.get('label', '')}")
+        return
+    if getattr(answer, "engine_choice", None) and not answer.refusal:
+        # К-21: вместо ответа — шаг выбора книги двигателя; цитат нет,
+        # поэтому блоки доказательств и вердикт ниже не печатаются.
+        print(str(answer.engine_choice.get("question", "")))
+        for option in answer.engine_choice.get("options", []):
             print(f"  {option.get('id', '?')} — {option.get('label', '')}")
         return
     display = None
@@ -473,6 +488,14 @@ def _record_session(session: Session, answer: Answer) -> None:
             answer.question, "clarify",
             reason=str(answer.clarification.get("reason", "")),
             options=list(answer.clarification.get("options", [])))
+    elif getattr(answer, "engine_choice", None):
+        # К-21: исход «выбор книги» — свой ярлык в сессии, чтобы
+        # :meth:`Session.pending_engine` нашёл вариант на следующей реплике
+        # и не считался лимитом уточнений.
+        session.record(
+            answer.question, "ask_engine",
+            reason=str(answer.engine_choice.get("reason", "")),
+            options=list(answer.engine_choice.get("options", [])))
     else:
         session.record(answer.question, "answer")
     save_context(session)
@@ -485,6 +508,8 @@ def _cmd_ask(args: argparse.Namespace) -> int:
     файле сессии рядом с графом; уточняющий вопрос (поле
     ``clarification`` ответа) завершает команду кодом 3, а третье
     уточнение подряд — детерминированный отказ без обращения к поиску.
+    К-21: шаг «выбор книги двигателя» (поле ``engine_choice``) — отдельный
+    исход, тоже код 3; книга из ответа-кода уходит в поиск фильтром.
     """
     if args.debug:
         logging.basicConfig(
@@ -546,11 +571,17 @@ def _cmd_ask(args: argparse.Namespace) -> int:
                 else:
                     _print_text(answer, [], False)
                 return 1  # finally закроет store
+            # К-21: ответ-код на шаге выбора книги — двигатель берётся из
+            # варианта прошлой реплики; тема вопроса при этом не меняется.
+            # Пустая строка значит «шага не было»: в build_answer уходит
+            # None, иначе фильтр «книга не задана» не отличить от пустой.
+            engine = session.pending_engine(args.question) or None
             question = session.refine(args.question)
         else:
             question = args.question
+            engine = None
         answer = build_answer(store, question, args.aircraft_type,
-                              search_mode=args.search_mode)
+                              search_mode=args.search_mode, engine=engine)
         checks = verify_citations(answer, store)
         # Печать идёт до закрытия store: текстовый рендер проверяет
         # store.is_continuation у листов-продолжений, процитированных
@@ -566,8 +597,9 @@ def _cmd_ask(args: argparse.Namespace) -> int:
             _record_session(session, answer)
     finally:
         store.close()
-    if (answer is not None and answer.clarification
-            and not answer.refusal):
+    if (answer is not None and not answer.refusal
+            and (answer.clarification
+                 or getattr(answer, "engine_choice", None))):
         return 3
     return 0 if verified else 1
 

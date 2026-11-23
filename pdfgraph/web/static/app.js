@@ -244,6 +244,9 @@ const FEEDBACK_LABELS = {
   answer: "Это не то",
   refusal: "Ответ в документах есть",
   clarify: "Вопрос был понятен",
+  /* К-21: на шаге выбора книги ответа ещё не было — жалуются на неверную
+     книгу или на сам вопрос. */
+  ask_engine: "Книга или вопрос не те",
 };
 
 function feedbackNode(question, payload) {
@@ -292,24 +295,48 @@ function appendTechcardMore(message, more) {
   if (more) message.append(el("p", "neighbors", `Ещё ${more} карт раздела`));
 }
 
+/* К-21: кнопки отработанного шага гасятся. Иначе повторный клик уходил
+   на сервер вторым выбором, а сервер отвечал «Сессия потеряна»: у
+   уточнения вариантов уже нет (conversation.resolve_clarification_reply
+   очищает pending_options после первого выбора). */
+let liveOptions = null;
+
+function retireOptions() {
+  if (!liveOptions) return;
+  for (const button of liveOptions.querySelectorAll("button.option")) {
+    button.disabled = true;
+  }
+  liveOptions = null;
+}
+
+/* К-21: шаг выбора книги двигателя приходит тем же исходом «уточнение»
+   (status: ask_engine); текст шага — из payload.engine_choice.question,
+   у варианта-книги нет документа и листа. */
 function renderClarify(message, payload) {
   const box = el("div", "clarify");
-  box.append(el("p", null, "Требуется уточнение"));
+  const choice = payload.engine_choice;
+  box.append(el("p", null,
+    (choice && choice.question) || "Требуется уточнение"));
   const options = el("div", "options");
   for (const option of payload.options || []) {
     const button = el("button", "option");
     button.append(el("span", null, `${option.id} — ${option.label}`));
-    const doc = el("span", "option-doc",
-      `${option.document || "—"} · раздел ${option.page ?? "—"}`);
-    button.append(doc);
+    if (option.document || option.page !== undefined) {
+      const doc = el("span", "option-doc",
+        `${option.document || "—"} · раздел ${option.page ?? "—"}`);
+      button.append(doc);
+    }
     // Ф1.26: выбор варианта уходит с session_id и selected_option —
     // сервер резолвит выбор и ищет дальше (без цикла уточнений).
-    button.addEventListener("click",
-      () => ask(option.label, option.id));
+    button.addEventListener("click", () => {
+      retireOptions();
+      ask(option.label, option.id);
+    });
     options.append(button);
   }
   box.append(options);
   message.append(box);
+  liveOptions = options;
 }
 
 function renderQuestion(text) {
@@ -352,6 +379,8 @@ async function ask(question, selectedOption) {
     const payload = await response.json();
     if (payload.session_id) sessionId = payload.session_id;
     pending.remove();
+    /* К-21: новая реплика закрывает предыдущий шаг — его кнопки гаснут. */
+    retireOptions();
     if (payload.status === "answer") renderAnswer(message, payload);
     else if (payload.status === "refusal") renderRefusal(message, payload);
     else renderClarify(message, payload);
@@ -376,6 +405,7 @@ const newDialog = document.getElementById("new-dialog");
 if (newDialog) {
   newDialog.addEventListener("click", () => {
     sessionId = "";
+    retireOptions();
     feed.replaceChildren();
     try {
       sessionStorage.removeItem(SESSION_KEY);

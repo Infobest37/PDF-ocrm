@@ -22,8 +22,13 @@ import pytest  # noqa: E402
 
 from pdfgraph.answer import (  # noqa: E402
     build_answer,
+    engine_books,
+    engine_choice,
+    filter_by_engine,
     named_aggregates,
+    named_engine,
     prefer_aggregate_order,
+    prefer_work_title,
     without_foreign_aggregate,
 )
 from pdfgraph.documents import fill_aggregates, fill_missing  # noqa: E402
@@ -194,16 +199,24 @@ def test_engine_answer_does_not_cite_apu_book(tmp_path, monkeypatch):
 
     Поиск подменён (как в tests/test_answer.py): канал отдаёт первым лист
     АИ-9В — ровно тот случай, что владелец увидел в живой программе.
+    К-21: книга двигателя приходит параметром ``engine`` (шаг выбора книги
+    стоит до ответа, поэтому без параметра ответа здесь уже нет), а в
+    поисковый запрос подставляется её имя — поэтому листы называют
+    двигатель, как настоящие листы РЭ.
     """
     import pdfgraph.answer as answer_module
 
     store = make_store(tmp_path, [TV3, AI9])
     try:
-        fragments = [sheet(AI9, 0.95), sheet(TV3, 0.94)]
+        for document, name in ((TV3, "ТВ3-117"), (AI9, "АИ-9В")):
+            text = f"{name} {SNIPPET}"
+            store.upsert_page(document, 2, "Ми-8МТВ", "072.00.00", "", text,
+                              text.lower())
+        fragments = [sheet(AI9, 0.95, page=2), sheet(TV3, 0.94, page=2)]
         monkeypatch.setattr(answer_module, "search",
                             lambda *_args, **_kwargs: list(fragments))
         answer = build_answer(store, ENGINE_QUESTION, "Ми-8МТВ",
-                              search_mode="lexical")
+                              search_mode="lexical", engine="ТВ3-117")
         assert not answer.refusal
         assert answer.fragments[0].document == TV3
         cited = {answer.fragments[index].document
@@ -215,3 +228,257 @@ def test_engine_answer_does_not_cite_apu_book(tmp_path, monkeypatch):
     finally:
         store.close()
 
+# --- К-21: шаг выбора книги двигателя ---------------------------------------
+
+
+def test_engine_books_lists_only_books_present_in_db(tmp_path):
+    """Шаг выбора предлагает только книги, которые есть в базе."""
+    store = make_store(tmp_path, [TV3, AI9])
+    try:
+        assert engine_books(store) == ["ТВ3-117", "АИ-9В"]
+    finally:
+        store.close()
+    plain_dir = tmp_path / "plain"
+    plain_dir.mkdir()
+    plain = make_store(plain_dir, [PLANER])
+    try:
+        assert engine_books(plain) == []
+    finally:
+        plain.close()
+
+
+def test_engine_choice_text_and_options_are_pinned(tmp_path):
+    """Текст шага и варианты заморожены; цитат и листов у вариантов нет."""
+    store = make_store(tmp_path, [TV3, AI9, SAFIR])
+    try:
+        choice = engine_choice(store, ENGINE_QUESTION)
+        assert choice["decision"] == "ask_engine"
+        assert choice["question"] == (
+            "Уточните двигатель: ТВ3-117 / АИ-9В / SAFIR")
+        assert [option["label"] for option in choice["options"]] == [
+            "ТВ3-117", "АИ-9В", "SAFIR"]
+        assert [option["id"] for option in choice["options"]] == ["1", "2", "3"]
+        for option in choice["options"]:
+            assert option["engine"] == option["label"]
+            assert option["fragment_ids"] == []
+    finally:
+        store.close()
+
+
+def test_engine_choice_skipped_when_engine_named(tmp_path):
+    """Имя двигателя в вопросе отменяет шаг выбора книги."""
+    store = make_store(tmp_path, [TV3, AI9, SAFIR])
+    try:
+        for named in ("ТВ3-117", "тв3", "ТВ-3", "АИ-9В", "Safir", "сафир"):
+            assert engine_choice(store, f"{ENGINE_QUESTION} {named}") is None, named
+    finally:
+        store.close()
+
+
+def test_engine_choice_needs_engine_word_and_procedure_intent(tmp_path):
+    """Без слова «двигатель», без интента-процедуры и на одной книге шага нет."""
+    store = make_store(tmp_path, [TV3, AI9, SAFIR])
+    try:
+        assert engine_choice(store, PLAIN_QUESTION) is None
+        assert engine_choice(store, APU_QUESTION) is None
+        assert engine_choice(
+            store, "какое давление масла должно быть в двигателе") is None
+    finally:
+        store.close()
+    single_dir = tmp_path / "single"
+    single_dir.mkdir()
+    single = make_store(single_dir, [TV3])
+    try:
+        assert engine_choice(single, ENGINE_QUESTION) is None
+    finally:
+        single.close()
+
+
+def test_named_engine_reads_words_only():
+    """Имя книги читается теми же словами, что отменяют шаг выбора."""
+    assert named_engine("двигатель ТВ3-117 не запускается") == "ТВ3-117"
+    assert named_engine("тв-3 греется") == "ТВ3-117"
+    assert named_engine("АИ-9 не запускается") == "АИ-9В"
+    assert named_engine("Safir PG 05-01") == "SAFIR"
+    assert named_engine(ENGINE_QUESTION) is None
+
+
+def test_filter_by_engine_keeps_chosen_and_plain_books(tmp_path):
+    """Фильтр книги оставляет её листы и книги без признака агрегата."""
+    store = make_store(tmp_path, [TV3, AI9, SAFIR, PLANER])
+    try:
+        fragments = [sheet(AI9, 0.99), sheet(PLANER, 0.98),
+                     sheet(TV3, 0.97), sheet(SAFIR, 0.96)]
+        kept = filter_by_engine(store, "ТВ3-117", fragments)
+        assert [item.document for item in kept] == [PLANER, TV3]
+        assert [item.score for item in kept] == [0.98, 0.97]
+        assert filter_by_engine(store, "АИ-9В", fragments) == [
+            fragments[0], fragments[1]]
+    finally:
+        store.close()
+
+
+def _work_title_store(tmp_path, title: str) -> Store:
+    """Store с листом-техкартой ТВ3 (поле «Наименование работы»)."""
+    store = make_store(tmp_path, [TV3])
+    text = f"ТЕХКАРТА\nНаименование работы: {title}"
+    store.upsert_page(TV3, 5, "Ми-8МТВ", "072.00.00", "", text, text.lower())
+    store.set_page_kind(TV3, 5, "techcard")
+    return store
+
+
+def test_prefer_work_title_promotes_matching_techcard(tmp_path):
+    """Лист-техкарта с названием работы вопроса идёт первым, состав прежний."""
+    store = _work_title_store(
+        tmp_path, "Регулировка давления масла в системе смазки")
+    try:
+        fragments = [sheet(TV3, 0.95, page=1), sheet(TV3, 0.90, page=5)]
+        promoted = prefer_work_title(store, ENGINE_QUESTION, fragments)
+        assert [item.page for item in promoted] == [5, 1]
+        assert promoted[1] == fragments[0]
+        assert fragments[0].page == 1  # исходный список не переставлен
+    finally:
+        store.close()
+
+
+def test_prefer_work_title_needs_two_shared_stems(tmp_path):
+    """Одна общая основа — не повод переставлять выдачу."""
+    store = _work_title_store(tmp_path, "Регулировка зазоров")
+    try:
+        fragments = [sheet(TV3, 0.95, page=1), sheet(TV3, 0.90, page=5)]
+        assert prefer_work_title(store, ENGINE_QUESTION, fragments) == fragments
+    finally:
+        store.close()
+
+
+def test_build_answer_returns_ask_engine_before_answer(tmp_path, monkeypatch):
+    """Процедура про двигатель без имени книги — исход ask_engine, не отказ.
+
+    Поиск подменён: до вопроса о книге дело доходит даже с готовой выдачей.
+    """
+    import pdfgraph.answer as answer_module
+
+    store = make_store(tmp_path, [TV3, AI9, SAFIR])
+    try:
+        monkeypatch.setattr(answer_module, "search",
+                            lambda *_args, **_kwargs: [sheet(TV3)])
+        answer = build_answer(store, ENGINE_QUESTION, "Ми-8МТВ",
+                              search_mode="lexical")
+        assert answer.engine_choice is not None
+        assert answer.engine_choice["decision"] == "ask_engine"
+        assert answer.refusal is False
+        assert answer.claims == []
+        assert answer.fragments == []
+    finally:
+        store.close()
+
+
+def test_build_answer_with_engine_drops_other_engine_books(tmp_path,
+                                                          monkeypatch):
+    """Выбранная книга сужает выдачу: листов АИ-9В и SAFIR в ней нет."""
+    import pdfgraph.answer as answer_module
+
+    store = make_store(tmp_path, [TV3, AI9, SAFIR])
+    try:
+        fragments = [sheet(AI9, 0.95), sheet(SAFIR, 0.94), sheet(TV3, 0.93)]
+        monkeypatch.setattr(answer_module, "search",
+                            lambda *_args, **_kwargs: list(fragments))
+        answer = build_answer(store, ENGINE_QUESTION, "Ми-8МТВ",
+                              search_mode="lexical", engine="ТВ3-117")
+        assert answer.engine_choice is None
+        assert [item.document for item in answer.fragments] == [TV3]
+    finally:
+        store.close()
+
+
+def test_build_answer_engine_does_not_leave_without_fragments(tmp_path,
+                                                              monkeypatch):
+    """Если своей книги в выдаче нет, фильтр не оставляет пустоту."""
+    import pdfgraph.answer as answer_module
+
+    store = make_store(tmp_path, [TV3, AI9])
+    try:
+        monkeypatch.setattr(answer_module, "search",
+                            lambda *_args, **_kwargs: [sheet(AI9)])
+        answer = build_answer(store, ENGINE_QUESTION, "Ми-8МТВ",
+                              search_mode="lexical", engine="ТВ3-117")
+        assert [item.document for item in answer.fragments] == [AI9]
+    finally:
+        store.close()
+
+
+# --- К-21: книга в тексте поискового запроса (решение владельца 20.11.2026) ---
+
+
+def test_engine_choice_puts_chosen_book_first(tmp_path, monkeypatch):
+    """К-21: листы выбранной книги идут первыми, даже если поиск дал их ниже.
+
+    Состав выдачи не меняется (книги без признака остаются подтверждением:
+    информация про двигатель бывает и в РТЭ), меняется только порядок —
+    первая цитата берётся из книги, которую выбрал инженер.
+    """
+    import pdfgraph.answer as answer_module
+
+    store = make_store(tmp_path, [PLANER, SAFIR, TV3])
+    try:
+        fragments = [sheet(PLANER, 0.99), sheet(TV3, 0.98), sheet(SAFIR, 0.97)]
+        monkeypatch.setattr(answer_module, "search",
+                            lambda *_args, **_kwargs: list(fragments))
+        answer = build_answer(store, ENGINE_QUESTION, "Ми-8МТВ",
+                              search_mode="lexical", engine="SAFIR")
+        assert answer.fragments[0].document == SAFIR
+        assert answer.fragments[0].score == 0.97
+        assert answer.claims[0].evidence[0] == 0
+        assert {answer.fragments[index].document
+                for claim in answer.claims for index in claim.evidence} == {
+                    SAFIR, PLANER}
+    finally:
+        store.close()
+
+
+def test_engine_param_composes_search_query(tmp_path, monkeypatch):
+    """Выбранная книга подставляется в текст поискового запроса.
+
+    Владелец 20.11.2026: программа «собирает вопрос до кучи» — вопрос
+    «как проверить давление масла в двигателе?» с выбранной книгой SAFIR
+    ищется как «как проверить давление масла в двигателе SAFIR?». Вопрос
+    ответа, цитаты и машинная проверка остаются прежними.
+    """
+    import pdfgraph.answer as answer_module
+
+    store = make_store(tmp_path, [TV3, AI9, SAFIR])
+    seen: list[str] = []
+
+    def fake_search(_store, question, *_args, **_kwargs):
+        seen.append(question)
+        return [sheet(SAFIR)]
+
+    try:
+        monkeypatch.setattr(answer_module, "search", fake_search)
+        answer = build_answer(
+            store, "как проверить давление масла в двигателе?", "Ми-8МТВ",
+            search_mode="lexical", engine="SAFIR")
+        assert seen == ["как проверить давление масла в двигателе SAFIR?"]
+        assert answer.question == "как проверить давление масла в двигателе?"
+    finally:
+        store.close()
+
+
+def test_engine_param_appends_name_without_question_mark(tmp_path, monkeypatch):
+    """Вопрос без «?» получает имя книги в конце — ровно один раз."""
+    import pdfgraph.answer as answer_module
+
+    store = make_store(tmp_path, [TV3])
+    seen: list[str] = []
+
+    def fake_search(_store, question, *_args, **_kwargs):
+        seen.append(question)
+        return [sheet(TV3)]
+
+    try:
+        monkeypatch.setattr(answer_module, "search", fake_search)
+        build_answer(store, ENGINE_QUESTION, "Ми-8МТВ", search_mode="lexical",
+                     engine="ТВ3-117")
+        assert seen == [f"{ENGINE_QUESTION} ТВ3-117"]
+    finally:
+        store.close()

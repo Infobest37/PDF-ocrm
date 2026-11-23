@@ -103,6 +103,17 @@ class Conversation:
         )
         if option is None:
             return None
+        # К-21: выбор книги двигателя — не «похожий лист», а фильтр выдачи.
+        # Цитат у варианта нет (``fragment_ids`` пуст), запрос не дополняется
+        # именем книги: книга уходит в поиск параметром ``engine``, иначе
+        # добавка слова меняет семантический поиск и лидер выпадает из топа.
+        engine = str(option.get("engine", "") or "")
+        if engine:
+            base = self.current_query or self.pending_question or ""
+            self.pending_options = []
+            self.pending_fragments = []
+            return {"action": "select_engine", "option": option,
+                    "fragments": [], "query": base, "engine": engine}
         selected = [
             self.pending_fragments[index]
             for index in option.get("fragment_ids", [])
