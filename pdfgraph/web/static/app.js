@@ -12,7 +12,7 @@ const LAYER_RU = {
   "base": "базовый",
   "supplement": "дополнение",
   "change": "изменение",
-  "unknown": "слой не определён",
+  "unknown": "слой в базе не указан",
 };
 
 const SCOPE_RU = {
@@ -114,18 +114,42 @@ async function renderThumb(citation) {
 function neighborsNode(neighbors) {
   if (!neighbors || !neighbors.length) return null;
   /* Ф2.9: ссылки соседних листов строит сервер (sheet_links) — та же
-     единая точка, что у цитат и карточки; открывается full-вьюер. */
+     единая точка, что у цитат и карточки; открывается full-вьюер.
+     К-33: соседи группируются по книге — иначе лист другой книги
+     читается как «рядом в той же книге». */
   const box = el("p", "neighbors",
     "Соседние листы (может быть продолжение): ");
-  neighbors.forEach((neighbor, index) => {
+  neighborsByDocument(neighbors).forEach((group, index) => {
     if (index) box.append("; ");
-    const link = el("a", null,
-      `${neighbor.document} лист ${neighbor.page} — ${neighbor.label}`);
-    link.href = neighbor.full_url || "#";
-    link.target = "_blank";
-    box.append(link);
+    const label = el("span", "neighbors-book", `${group.document}: `);
+    box.append(label);
+    group.items.forEach((neighbor, itemIndex) => {
+      if (itemIndex) box.append(", ");
+      const link = el("a", null,
+        `лист ${neighbor.page} — ${neighbor.label}`);
+      link.href = neighbor.full_url || "#";
+      link.target = "_blank";
+      box.append(link);
+    });
   });
   return box;
+}
+
+// К-33: соседи одной книги — одна группа, порядок как пришёл с сервера.
+function neighborsByDocument(neighbors) {
+  const order = [];
+  const byDocument = new Map();
+  neighbors.forEach((neighbor) => {
+    const key = neighbor.document || "книга не указана";
+    if (!byDocument.has(key)) {
+      byDocument.set(key, []);
+      order.push(key);
+    }
+    byDocument.get(key).push(neighbor);
+  });
+  return order.map((document) => ({
+    document, items: byDocument.get(document),
+  }));
 }
 
 // Ф1.9: запрошенные карты, которых нет в базе — отдельная строка, не цитата.
@@ -189,9 +213,14 @@ function renderAnswer(message, payload) {
       for (const item of display.items) {
         message.append(el("p", "answer-text", "• " + item));
       }
-    } else if (!display.note) {
-      message.append(el("p", "answer-text",
-        "Нормы на листе не нашёл. Ближайшие листы — ниже."));
+    } else {
+      /* К-33: пометка сервера («найден лист с упоминанием …, но
+         числового значения на нём не указано») печатается как есть;
+         жёсткая фраза остаётся только когда пометки нет вовсе. */
+      const honest = payload.param_norm_missing;
+      message.append(el("p", "answer-text", honest
+        ? honest
+        : "Нормы на листе не нашёл. Ближайшие листы — ниже."));
     }
     const source = el("p", "answer-source", display.source + " ");
     if (display.source_url) {

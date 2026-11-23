@@ -26,6 +26,7 @@
 
 from __future__ import annotations
 
+import difflib
 import re
 import sqlite3
 
@@ -61,8 +62,6 @@ _PAGE_REF_RE = re.compile(r"^стр\.?\s*\d+", re.I)
 def _contains_term(haystack: str, term: str) -> bool:
     """Нормализованное вхождение термина (правило Ф1.3а)."""
     return term in normalize_for_search(haystack)
-
-
 def is_header_line(line: str, question_words: set[str] | None = None
                    ) -> bool:
     """Строка-мусор? Вопросные слова и заголовки спасают строку."""
@@ -109,6 +108,101 @@ def is_header_line(line: str, question_words: set[str] | None = None
 def _header_key(lines: list[str]) -> str:
     """Ключ колонтитула: первые две строки листа."""
     return "|".join(line.strip() for line in lines[:2])
+
+
+#: К-32: сколько первых строк других листов считаются шапкой книги.
+#: Замер по РЭ1 кн.2 (23.11.2026): шапка «TB3-117 / РУКОВОДСТВО…» стоит
+#: первой-второй строкой, но на отдельных листах её сдвигают OCR-обрывки
+#: («2,9 275», «—») — поэтому смотрим три первые строки.
+HEADER_TOP_LINES = 3
+
+
+def _header_line_set(store: Store, document: str, page: int) -> set[str]:
+    """К-32: строки шапки книги — по одной строке из первых трёх.
+
+    Возвращает нормализованные строки (`_header_line_key`), а не пары:
+    сравнение по паре первых строк пропускало колонтитул, когда OCR
+    ставил перед ним обрывки. Пустой набор — данных нет.
+    """
+    import logging
+
+    logger = logging.getLogger(__name__)
+    try:
+        rows = store._connection.execute(
+            "SELECT text FROM pages WHERE document = ? AND page <> ? "
+            "AND TRIM(COALESCE(text, '')) <> '' LIMIT ?",
+            (document, page, HEADER_SAMPLE_PAGES)).fetchall()
+    except (sqlite3.Error, TypeError, AttributeError) as error:
+        logger.warning("header lines unavailable: %s", error)
+        return set()
+    try:
+        rows = list(rows)
+    except TypeError as error:
+        # Подделки соединения в тестах возвращают Mock, а не курсор:
+        # чистка работает без шапки, отсутствие не глушится молча.
+        logger.warning("header lines unavailable: %s", error)
+        return set()
+    counts: dict[str, int] = {}
+    for (text,) in rows:
+        lines = [line for line in (text or "").splitlines() if line.strip()]
+        seen_here: set[str] = set()
+        for line in lines[:HEADER_TOP_LINES]:
+            key = _header_line_key(line)
+            if key and key not in seen_here:
+                seen_here.add(key)
+                counts[key] = counts.get(key, 0) + 1
+    # Повторяющаяся строка — шапка; единичное совпадение может быть
+    # случайным совпадением заголовка раздела.
+    return {key for key, count in counts.items() if count >= 2}
+
+
+def _header_line_key(line: str) -> str:
+    """Ключ строки шапки: нормализованный текст без пробелов и знаков."""
+    stripped = re.sub(r"[^0-9a-zа-яё]+", "", normalize_for_search(line))
+    return stripped if len(stripped) >= 3 else ""
+
+
+def _same_header_line(line_key: str, header_keys: set[str]) -> bool:
+    """К-32: строка совпала с шапкой книги — точно или с OCR-искажением.
+
+    Два разных искажения шапки встречаются в базе (замер 23.11.2026):
+    «РУНОВОДСТВО ПО ТЕХНИЧЕСНОЯ ЭКСПЛУАТАЦИИ» (похожесть с шапкой 0.92)
+    и «PYHOSOLCTBO ПО ТЕХНИЧЕСКОЙ SHKCIIYATALHH» (похожесть всего 0.36 —
+    OCR прочитал половину слов латиницей). Поэтому: точное совпадение,
+    либо похожесть ≥0.8, либо латиница больше половины букв — тогда
+    строка сверяется с шапкой после подстановки латиница→кириллица.
+    """
+    if not line_key:
+        return False
+    if line_key in header_keys:
+        return True
+    if len(line_key) < 12:
+        return False
+    for header_key in header_keys:
+        if abs(len(header_key) - len(line_key)) > 6:
+            continue
+        if difflib.SequenceMatcher(None, line_key, header_key).ratio() >= 0.8:
+            return True
+    latin = sum(1 for char in line_key if "a" <= char <= "z")
+    if latin * 2 <= len(line_key):
+        return False
+    # OCR подставил латиницу вместо похожих кириллических букв.
+    # Порог 0.6 — середина разрыва (замер 23.11.2026): у двойного
+    # искажения шапки после подстановки 0.74, у законных строк листа
+    # («НАСОС-РЕГУЛЯТОР - ОПИСАНИЕ И РАБОТА», пункт перечня) — 0.32–0.36.
+    restored = line_key.translate(_LATIN_TO_CYRILLIC)
+    return any(
+        difflib.SequenceMatcher(None, restored, header_key).ratio() >= 0.6
+        for header_key in header_keys
+    )
+
+
+#: К-32: латиница, которой OCR заменяет кириллицу в шапке книги.
+_LATIN_TO_CYRILLIC = str.maketrans({
+    "a": "а", "b": "в", "c": "с", "e": "е", "h": "н", "k": "к", "m": "м",
+    "o": "о", "p": "р", "t": "т", "x": "х", "y": "у",
+})
+
 
 
 def _running_headers(store: Store, document: str, page: int
@@ -159,12 +253,20 @@ def _strip_leaders(line: str) -> str:
 
 
 def clean_page_lines(lines: list[str], header_lines: set[str],
-                     question_words: set[str] | None = None
+                     question_words: set[str] | None = None,
+                     header_line_set: set[str] | None = None
                      ) -> list[str]:
     """Удалить строки-мусор (карточка Ф2.3, п. 1; исключения — см. выше).
 
     ``header_lines`` — ключи колонтитулов других листов
-    (:func:`_header_key` от первых двух строк).
+    (:func:`_header_key` от первых двух строк); срезаются только как пара
+    первых строк.
+
+    К-32: ``header_line_set`` — строки шапки книги (нормализованные,
+    :func:`_header_line_key`); такая строка вырезается в любом месте
+    листа, потому что OCR ставит перед шапкой обрывки («2,9 275», «—») и
+    сравнение пары первых строк промахивается. Слово вопроса спасает
+    строку (шапка техкарты может нести название работы).
     """
     # Колонтитул — по определению первые две строки листа: если их пара
     # совпала с другими листами, срезаем обе разом.
@@ -177,6 +279,13 @@ def clean_page_lines(lines: list[str], header_lines: set[str],
         line = re.sub(r"^(.)\1{4,}\s*", "", _strip_leaders(raw.strip()))
         if not line:
             continue
+        # К-32: строка шапки книги — не текст ответа (если в ней нет
+        # слова вопроса).
+        if header_line_set and _same_header_line(_header_line_key(line),
+                                                 header_line_set):
+            if not (question_words and any(
+                    _contains_term(line, word) for word in question_words)):
+                continue
         if not is_header_line(line, question_words):
             cleaned.append(line)
     return cleaned
@@ -939,8 +1048,13 @@ def lead_paragraph(store: Store, question: str,
     lines = [line for line in text.splitlines() if line.strip()]
     headers = _running_headers(store, str(fragment.document),
                                int(fragment.page))
+    # К-32: строки шапки книги — вырезаются в любом месте листа, иначе
+    # «РУКОВОДСТВО ПО ТЕХНИЧЕСКОЙ ЭКСПЛУАТАЦИИ» открывает абзац.
+    header_line_set = _header_line_set(store, str(fragment.document),
+                                       int(fragment.page))
     terms = set(question_terms(question))
-    cleaned = clean_page_lines(lines, headers, question_words=terms)
+    cleaned = clean_page_lines(lines, headers, question_words=terms,
+                               header_line_set=header_line_set)
     cleaned_text = "\n".join(cleaned)
     sentences = select_sentences(question, cleaned_text)
     if sentences:
