@@ -147,7 +147,11 @@ def test_snippet_is_centered_on_the_match(fx_store):
     hits = search(fx_store, "радиомаяк", limit=50)
     hit90 = next(h for h in hits if h.page == 90)
     assert "РАДИОМАЯК" in hit90.snippet.upper()
-    assert len(hit90.snippet) == 200                    # полное окно вокруг совпадения
+    # К-27: чтобы не обрывать слово, край может отойти внутрь: длина окна
+    # лежит в пределах ±допуска сдвига от SNIPPET_CHARS.
+    from pdfgraph.query import BOUNDARY_TOLERANCE, SNIPPET_CHARS
+    assert SNIPPET_CHARS - BOUNDARY_TOLERANCE <= len(hit90.snippet) \
+        <= SNIPPET_CHARS + BOUNDARY_TOLERANCE
     assert hit90.char_start > 200                       # окно сдвинуто к совпадению
     assert long_text[hit90.char_start:hit90.char_end] == hit90.snippet
 
