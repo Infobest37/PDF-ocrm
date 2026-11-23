@@ -387,6 +387,69 @@ def _param_page_text(store: Store, document: str, page: int) -> str:
         return ""
 
 
+#: К-34: на сколько листов ниже топ-3 ищется норма, если в топ-3 её нет.
+PARAM_NORM_DEEP_LIMIT = 20
+
+#: К-34: слова вопроса, которые не помогают отличить лист-норму: класс
+#: параметра назван вопросом, служебные слова есть почти на любом листе.
+_PARAM_WORDS = ("давление", "давления", "температура", "температуры",
+                "момент", "расход", "зазор", "обороты", "напряжение", "ток",
+                "какой", "какая", "какие", "каков", "каково", "сколько",
+                "нормы", "норма", "норму", "чему", "укажите")
+
+
+def _norm_question_words(question: str) -> list[str]:
+    """Слова вопроса (длина ≥5), которые должен знать лист-норма.
+
+    Параметр (давление/температура/…) и служебные слова выкидываются:
+    вопрос «какие нормы давления масла в главном редукторе» оставляет
+    «масла» и «главном» — их знает лист ВР-14 и не знает карточка дефекта
+    про высотомер.
+    """
+    words: list[str] = []
+    for word in re.findall(r"[а-яё]{5,}", question.lower()):
+        if word in _PARAM_WORDS or word in words:
+            continue
+        words.append(word)
+    return words
+
+
+def _param_norm_deeper_hits(store: Store, question: str, param_name: str,
+                            patterns: tuple[re.Pattern[str], ...],
+                            fragments: list) -> list[tuple[int, str, str]]:
+    """К-34: единица класса параметра глубже топ-3 — [(индекс, документ, лист)].
+
+    Берутся только листы, которые знают слово вопроса глубже класса
+    параметра (сравнение по началу: «редуктор» ↔ «редукторе»); иначе
+    карточка дефекта со словом «давление» считалась бы нормой. Глубина —
+    ``PARAM_NORM_DEEP_LIMIT`` листов ниже топ-3. Ничего не найдено — пустой
+    список, отказ остаётся.
+    """
+    words = _norm_question_words(question)
+    if not words:
+        return []
+    found: list[tuple[int, str, str]] = []
+    stems = {word[:5] for word in words}
+    start = 3  # топ-3 проверен выше
+    for index, fragment in enumerate(fragments[start:start
+                                              + PARAM_NORM_DEEP_LIMIT],
+                                     start=start):
+        text = _param_page_text(store, fragment.document, fragment.page)
+        if not text:
+            continue
+        lowered = text.lower()
+        if not any(stem in lowered for stem in stems):
+            continue
+        if any(pattern.search(text) for pattern in patterns):
+            found.append((index, str(fragment.document or ""),
+                          str(fragment.page)))
+            break
+    if found:
+        logger.info("param_norm: норма «%s» найдена на листе-глубже %s л. %s",
+                    param_name, found[0][1], found[0][2])
+    return found
+
+
 def param_norm_verdict(store: Store, question: str, fragments: list) -> str:
     """Ф2.10: «нормы не нашёл» для вопроса о параметре; иначе пустая строка.
 
@@ -444,6 +507,18 @@ def param_norm_verdict(store: Store, question: str, fragments: list) -> str:
                 hits.append((index, match.group(2)))
                 break
     if not hits:
+        # К-34: норма может стоять ниже топ-3 — выше неё в выдаче идут
+        # карточки дефектов, где слово «давление» есть, а числа нет (живой
+        # прогон 23.11.2026: «какие нормы давления масла в главном
+        # редукторе» — таблица «Давление масла в редукторе, кгс/см”» на
+        # л.20 ВР-14, шестым листом). Ищем единицу глубже, но только на
+        # листе, который знает слова вопроса помимо параметра («главном»):
+        # карточка дефекта нормой не становится. Глубина ограничена —
+        # проверка не превращается в поиск по всей базе.
+        deeper = _param_norm_deeper_hits(store, question, param_name,
+                                         patterns, fragments)
+        if deeper:
+            return ""
         status = (f"нормы не нашёл: искал на листах {pages_str}; "
                   f"нормы «{param_name}» (число с единицей) там нет")
         if docs:
