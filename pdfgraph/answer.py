@@ -298,9 +298,14 @@ _PARAM_MM_RES = (re.compile(rf"(?:({_PARAM_NUM})\s*)?(мм)(?![а-яё])"),)
 _PARAM_TORQUE_RES = (
     re.compile(rf"(?:({_PARAM_NUM})\s*)?(Н\s*[·.]\s*м)"),
     re.compile(rf"(?:({_PARAM_NUM})\s*)?(Нм)(?![а-яё])"),
+    # К-37.1: OCR слипает единицу момента — «9...10 кгсем (90...100 Нем)»
+    # (живой л.176 Д-1697). Лишняя «е» между единицей и «м» — тот же класс
+    # единицы; сама величина показывается с листа дословно.
     re.compile(rf"(?:({_PARAM_NUM})\s*)?(кгс\s*[·.]\s*м)"),
     re.compile(rf"(?:({_PARAM_NUM})\s*)?(кгс\s+м)(?![а-яё])"),
     re.compile(rf"(?:({_PARAM_NUM})\s*)?(кгсм)(?![а-яё])"),
+    re.compile(rf"(?:({_PARAM_NUM})\s*)?(кгс\s+[еи]\s*м)(?![а-яё])"),
+    re.compile(rf"(?:({_PARAM_NUM})\s*)?([нН]\s*[еи]\s*м)(?![а-яё])"),
 )
 #: Расход в корпусе и в «л/мин», и в «л/ч»/«л/час» (л. 38 РЭ1: «Не
 #: более 0,3 л/ч»; л. 21 ВР-14: «Расход масла, л/час»).
@@ -535,12 +540,25 @@ def param_norm_verdict(store: Store, question: str, fragments: list) -> str:
     lowered = question.lower()
     wanted = [(stem, nom) for stem, nom, _acc in _PARAM_SYSTEM_STEMS
               if stem in lowered]
-    if not wanted:
-        return ""
+    # К-37.1: узел вне замкнутого списка («редуктор», «лапы») проверяется
+    # словами вопроса — как в поиске нормы по листу: основа берётся в начале
+    # слова и в падеже вопроса («редуктора» находят «редукторе»). Без этого
+    # живой вопрос «какой момент затяжки на лапах редуктора ВР-14» получал
+    # отказ на листе, где норма про этот же узел напечатана.
+    # К-37.1: узел вне замкнутого списка («редуктор») проверяется словами
+    # вопроса, если этот узел назван на листе с числом: «лапах» находят
+    # «лапы» там же. Живой вопрос «какой момент затяжки на лапах редуктора
+    # ВР-14» получал отказ на листе, где норма про этот же узел напечатана.
+    # Проверка не ослаблена: листа, знающего узел вопроса, нет — ниже прежний
+    # отказ.
+    object_stems = [word[:5] for word in _norm_question_words(question)]
     for index, _unit in hits:
         page_lower = texts[index].lower()
         if all(stem in page_lower for stem, _nom in wanted):
             return ""  # число относится к узлу из вопроса — обычный ответ
+        if object_stems and wanted and all(stem in page_lower
+                                           for stem in object_stems):
+            return ""
     hit_pages = ", ".join(
         f"{searched[index].document or '?'} л. {searched[index].page}"
         for index, _unit in hits)
@@ -591,6 +609,37 @@ _PROC_NOTE_RE = re.compile(r"параметр\w*\s+(?:работ|проверк|
 #: редуктора на режиме малого газа») — описание режима, не таблица
 #: эксплуатационных ограничений.
 _WORK_NOTE_RE = re.compile(r"абот\w* \w+ на режиме")
+
+
+#: К-37: предел длины предложения при поиске строки «глагол + значение».
+#: Живой л.522: глагол «затяните» и значение «12...14 Н•м» разделены 46
+#: символами («их моментом затяжки (…)»). Длинное предложение режется на
+#: куски этого размера, чтобы глагол одной процедуры не засчитал число
+#: следующей.
+K37_SENTENCE_MAX = 400
+
+
+def _k37_sentences(text: str) -> list[str]:
+    """Предложения дословного текста листа (К-37), до 400 символов.
+
+    Строки склеиваются через пробел и режутся по точке/точке с запятой с
+    учётом сокращений («2.2», «кгс/см2») — границей считается знак с
+    пробелом после него. Сверхдлинное предложение режется по ``;``
+    и по :data:`K37_SENTENCE_MAX` — чтобы абзац инструкции не становился
+    одним предложением, где глагол и число далеко друг от друга.
+    """
+    flat = " ".join(text.split())
+    parts = re.split(r"(?<=[.;!?])\s+", flat)
+    sentences: list[str] = []
+    for part in parts:
+        for chunk in re.split(r"\s*;\s*", part):
+            chunk = chunk.strip()
+            while len(chunk) > K37_SENTENCE_MAX:
+                sentences.append(chunk[:K37_SENTENCE_MAX])
+                chunk = chunk[K37_SENTENCE_MAX:]
+            if chunk:
+                sentences.append(chunk)
+    return sentences
 
 
 def _norm_sentences(text: str) -> list[str]:
@@ -695,6 +744,32 @@ def _header_hint_for(text: str, parameter_stem: str,
     if index < len(raw_lines):
         return raw_lines[index].strip()
     return text_lines(text)[index].strip()
+
+
+def _norm_line_hint_for(store: Store, fragment: Fragment, parameter: str,
+                        object_stems: list[str]) -> str:
+    """К-34/К-37.1: дословная строка нормы на листе лидера.
+
+    К-37.1: сначала — строка нормы («глагол нормирования + значение»,
+    :func:`pdfgraph.k37_norms.norm_line_of`), причём выбирается та, где назван
+    объект вопроса. Живой л.424 кн. 4: окно выдаёт «Момент затяжки болтов
+    (90±8) кгс•м», а норма про лапы — «Гайки затягиваются моментом 9...10
+    кгс•м (90...100 Н•м)». Строки нормы на листе нет — прежнее правило
+    шапки таблицы (К-34). Возвращается кусок ЛИСТА дословно; пустая строка —
+    ни нормы, ни шапки.
+    """
+    from pdfgraph.k37_norms import norm_line_of
+
+    try:
+        text = store.page_text(fragment.document, fragment.page)
+    except (sqlite3.Error, TypeError, ValueError, AttributeError):
+        return ""
+    if not text:
+        return ""
+    line = norm_line_of(text, parameter, object_stems)
+    if line:
+        return line
+    return _header_hint_for(text, parameter, object_stems)
 
 
 def _mention_note(question: str, parameter: str) -> str:
@@ -1112,6 +1187,7 @@ def _value_leader_state(store: Store, question: str,
                                 WINDOW_OBJECT_EXT)
     from pdfgraph.norms import is_value_question
     from pdfgraph.textclean import clean_search_text
+    from pdfgraph.k37_norms import norm_line as k37_norm_line
 
     # Ф1.32-связка: если подстановка алиаса сработала, объектные основы
     # берутся из РАСШИРЕННОГО вопроса — расшифровка («электродвигатель
@@ -1281,7 +1357,13 @@ def _value_leader_state(store: Store, question: str,
         return bool(_WORK_NOTE_RE.search(text_norm))
 
     def _windows(fragment: Fragment) -> tuple[bool, bool]:
-        """(полное окно нормы, табличная норма) на листе фрагмента."""
+        """(полное окно нормы, табличная норма) на листе фрагмента.
+
+        К-37: третья форма нормы — строка «глагол нормирования + значение»
+        (л.522 «затяните их моментом затяжки (12...14 Н•м)»); она
+        возвращается как «полное окно», потому что проверка не слабее:
+        слово параметра, глагол и значение стоят в одном предложении.
+        """
         try:
             text = store.page_text(fragment.document, fragment.page)
         except (sqlite3.Error, TypeError, ValueError, AttributeError):
@@ -1289,6 +1371,8 @@ def _value_leader_state(store: Store, question: str,
         if not text:
             return False, False
         text_norm = normalize_for_search(clean_search_text(text))
+        if _line_norm(text):
+            return True, True
         if substitute_stems and not any(stem in text_norm
                                         for stem in substitute_stems):
             return False, False
@@ -1309,6 +1393,21 @@ def _value_leader_state(store: Store, question: str,
     def _header_norm(text: str) -> bool:
         """К-34: на листе есть шапка таблицы с числами ниже — норма."""
         return _header_index_for(text, anchor, object_stems) >= 0
+
+    def _line_norm(text: str) -> bool:
+        """К-37: на листе есть строка «глагол нормирования + значение».
+
+        Случай л.522: «затяните их моментом затяжки (12...14 Н•м)» — число с
+        единицей в тексте одной строкой, но ни окно нормы (нет «±»/«не
+        менее»), ни табличная норма (нет слова параметра в строке) его не
+        видят. Предложения берутся по дословному тексту листа: строка
+        таблицы может быть разорвана переносом, а значение может стоять
+        далеко от глагола. Значение и глагол должны попасть в одно
+        предложение — иначе глагол одной процедуры засчитал бы число
+        следующей.
+        """
+        return any(k37_norm_line(sentence, anchor_parameter)
+                   for sentence in _k37_sentences(text))
 
     def _header_hint_for(text: str) -> str:
         """К-34: дословная строка шапки таблицы нормы по тексту листа.
@@ -1993,34 +2092,32 @@ def _question_norms(question: str) -> tuple[str, str, list[str]]:
 
 def norm_header_hint(store: Store, question: str,
                      fragments: list[Fragment]) -> str:
-    """К-34: дословная строка шапки таблицы нормы на лидере ответа.
+    """К-34/К-37.1: дословная строка нормы на лидере ответа.
 
     Публичная обёртка над тем же расчётом, что ведёт лидера в
     :func:`_value_leader_state`: вопрос-значение с параметром из словаря
-    норм, объектные стемы вопроса, шапка таблицы с единицей и числами в
-    пределах :data:`TABLE_HEADER_LOOKAHEAD` строк. Возвращается только
-    строка шапки (дословно из листа); пустая строка — шапки нет, вопроса
-    о значении нет или лидера нет. В claims и проверку цитат не ходит.
+    норм и объектные стемы вопроса. Строка нормы берётся двумя правилами —
+    «глагол нормирования + значение в предложении» (К-37.1,
+    :func:`_norm_line_hint_for`) и шапка таблицы с числами в пределах
+    :data:`TABLE_HEADER_LOOKAHEAD` строк (К-34). Возвращается только строка
+    (кусок листа дословно); пустая строка — ни нормы, ни шапки, вопроса о
+    значении нет или лидера нет. В claims и проверку цитат не ходит.
     """
-    from pdfgraph.norms import _PARAMETERS
-    from pdfgraph.textclean import clean_search_text
-
     if not fragments:
         return ""
     parameter, parameter_stem, object_stems = _question_norms(question)
     if not parameter_stem or not object_stems:
         return ""
     leader = fragments[0]
+    #: Тот же вход, что у перестановки лидера: строки листа ищут оба правила —
+    #: строка нормы по предложениям, шапка по строкам (:func:`text_lines`).
+    line = _norm_line_hint_for(store, leader, parameter, object_stems)
+    if line:
+        return line
     try:
         text = store.page_text(leader.document, leader.page)
     except (sqlite3.Error, TypeError, ValueError, AttributeError):
         return ""
-    if not text:
-        return ""
-    #: Тот же вход, что у перестановки лидера: очищенный и нормализованный
-    #: текст листа; строки сохраняются — шапка ищется по строкам.
-    #: Тот же вход, что у перестановки лидера: очищенный и нормализованный
-    #: текст листа; строки восстанавливает :func:`text_lines`.
     return _header_hint_for(text, parameter_stem, object_stems)
 
 
