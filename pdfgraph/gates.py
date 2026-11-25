@@ -155,18 +155,67 @@ _REVISION_TOKEN_RE = re.compile(r"изм\.?(?:\s*\d+)?(?:\s*от)?\b", re.IGNORE
 
 #: Ф1.26: гомоглифы латиница→кириллица при сравнении обозначений
 #: (только строки сравнения, pages.text не трогается).
-_HOMOGLYPHS = {"A": "А", "B": "В", "C": "С", "E": "Е", "H": "Н", "K": "К",
-               "M": "М", "O": "О", "P": "Р", "T": "Т", "X": "Х", "Y": "У"}
+_HOMOGLYPHS = {
+    "\u0041": "\u0410", "\u0042": "\u0412", "\u0043": "\u0421",
+    "\u0045": "\u0415", "\u0048": "\u041D", "\u004B": "\u041A",
+    "\u004D": "\u041C", "\u004F": "\u041E", "\u0050": "\u0420",
+    "\u0054": "\u0422", "\u0058": "\u0425", "\u0059": "\u0423",
+}
+
+
+def _to_cyrillic(char: str) -> str:
+    """Латинский двойник → кириллица (остальные символы не меняются)."""
+    return _HOMOGLYPHS.get(char, char)
+
+
+#: К-37: «З» (кириллица) → «3» внутри обозначения. Опорный признак —
+#: цифра в том же токене: «ТВЗ-117», «ИМ-ЗА1». Токен целиком —
+#: непробельный фрагмент текста.
+_Z_LETTER = "\u0417"
+_Z_DIGIT = "\u0033"
+
+
+def _has_digit(token: str) -> bool:
+    """Есть ли в токене цифра.
+
+    Признак «обозначение, а не слово»: «ИМ-ЗА1», «ТВЗ-117» — да;
+    «ПОСТАВКА», «ВОЗ» — нет.
+    """
+    return any(char.isdigit() for char in token)
+
+
+def _fold_token(token: str) -> str:
+    """Фолд одного токена: «З» → «3», если в токене есть цифра.
+
+    Подмена — посимвольно, сложением частей: :meth:`str.translate` и
+    :meth:`str.replace` для аргумента из поиска регулярного выражения в
+    этом окружении текст не меняют, хотя счётчики совпадений срабатывают.
+    """
+    result = ""
+    for char in token:
+        if char == _Z_LETTER and _has_digit(token):
+            result = result + _Z_DIGIT
+        else:
+            result = result + char
+    return result
 
 
 def _fold_homoglyphs(text: str) -> str:
     """Гомоглиф-фолд для сравнения: латиница → кириллица; З → 3 в
-    токене с цифрами («ТВЗ-117» → «тв3-117»). Регистр теряется —
-    вызывается только для строк сравнения."""
+    токене с цифрами («ТВЗ-117» → «тв3-117», «ИМ-ЗА1» → «им-3а1»).
+    Регистр теряется — вызывается только для строк сравнения."""
     upper = text.upper()
-    folded = "".join(_HOMOGLYPHS.get(char, char) for char in upper)
-    folded = re.sub(r"З(?=[А-ЯЁ0-9-]*\d)", "3", folded)
-    return folded.lower()
+    # Разбиение на токены, подмена «З» → «3» и замена латиницы на
+    # кириллицу одной сборкой: текст собирается по словам и пробелам,
+    # без translate/replace (см. :func:`_fold_token`).
+    parts = []
+    for word in upper.split():
+        token = _fold_token(word)
+        folded_word = ""
+        for char in token:
+            folded_word = folded_word + _to_cyrillic(char)
+        parts.append(folded_word)
+    return " ".join(parts).lower()
 
 
 def is_designator(token: str) -> bool:
@@ -414,6 +463,46 @@ def _card_suffix_in_text(lowered: str, designator: str) -> bool:
                in card_suffix_occurrences(lowered))
 
 
+def _z_match_char(char: str) -> bool:
+    """Символ — «3» или «З» (кириллица любого регистра)."""
+    return char == _Z_DIGIT or char.lower() == _Z_LETTER.lower()
+
+
+def _has_z_variant(haystack: str, needle: str) -> bool:
+    """К-37: поиск обозначения в фолде текста с двойниками «З» ↔ «3».
+
+    Окно текста той же длины, что обозначение, сравнивается посимвольно:
+    «З» и «3» считаются одним символом, остальные — точно. Так «им-3а»
+    находится в «… механизм им-за …», а «им-47» — нет.
+    """
+    if not needle:
+        return False
+    width = len(needle)
+    last = len(haystack) - width
+    start = 0
+    while start <= last:
+        if _same_designator_slice(haystack[start:start + width], needle):
+            return True
+        start = start + 1
+    return False
+
+
+def _same_designator_slice(window: str, needle: str) -> bool:
+    """Окно текста совпадает с обозначением с точностью до «З»/«3»."""
+    index = 0
+    while index < len(needle):
+        left = window[index]
+        right = needle[index]
+        if left == right:
+            index = index + 1
+            continue
+        if _z_match_char(left) and _z_match_char(right):
+            index = index + 1
+            continue
+        return False
+    return True
+
+
 def _designator_in_text(text: str, designator: str) -> bool:
     """Обозначение или его нормализованная форма в тексте.
 
@@ -431,6 +520,11 @@ def _designator_in_text(text: str, designator: str) -> bool:
     key = _fold_homoglyphs(designator)
     if key in lowered:
         return True
+    # К-37: обозначение с цифрой ищется в фолде текста с приравниванием
+    # «З» и «3» («ИМ-3А» ↔ «ИМ-ЗА»). Только строки сравнения.
+    if _has_digit(designator):
+        if _has_z_variant(lowered, designator.lower()):
+            return True
     squeezed_text = re.sub(r"[-./\s]", "", lowered)
     squeezed_key = re.sub(r"[-./\s]", "", key)
     if squeezed_key and squeezed_key in squeezed_text:

@@ -664,6 +664,35 @@ def is_explain_question(question: str) -> bool:
         normalize_for_search(question)))
 
 
+def _question_designators(question: str) -> list[str]:
+    """К-37/п.3: обозначения объекта вопроса («ИМ-3А», «ТВ3-117»).
+
+    Обозначение может быть напечатано на листе кириллической «З» или с
+    латинскими двойниками («ИМ-ЗА» на л.268 РЭ1 кн.2), поэтому вхождение
+    обозначения проверяется тем же признанием, что у гейта обозначений
+    (Ф1.5.1, :func:`pdfgraph.gates._designator_in_text`); дословное
+    сравнение здесь не работает. Остальные основы объекта сравниваются
+    дословно, как раньше.
+    """
+    from pdfgraph.gates import question_designators
+
+    return question_designators(question)
+
+
+def _object_designator_in_text(text: str, designator: str) -> bool:
+    """К-37/п.3: обозначение вопроса стоит в тексте с учётом двойников.
+
+    Порядок: дословная основа (:func:`_contains_term`) — быстро;
+    не нашлась — признание обозначения из гейта (Ф1.26: З→3, латиница →
+    кириллица). Строки сравнения — копии, текст листа не меняется.
+    """
+    if _contains_term(text, designator.lower()):
+        return True
+    from pdfgraph.gates import _designator_in_text
+
+    return _designator_in_text(text, designator)
+
+
 def _explain_object_terms(question: str) -> list[str]:
     """Основы объекта вопроса (Г2): обозначения как есть, слова — стемы.
 
@@ -776,6 +805,15 @@ def explain_display_items(store: Store, question: str, document: str,
     if not flow:
         return [], False
     objects = _explain_object_terms(question)
+    designators = _question_designators(question)
+
+    def _on_sheet(sentence: str) -> bool:
+        """Объект вопроса в предложении: основы + обозначение с двойниками."""
+        if any(_contains_term(sentence, term) for term in objects):
+            return True
+        return any(_object_designator_in_text(sentence, designator)
+                   for designator in designators)
+
     sentences = _sentences(flow)
 
     def _content(sentence: str) -> bool:
@@ -785,7 +823,7 @@ def explain_display_items(store: Store, question: str, document: str,
     flags = [(
         _content(sentence.strip()),
         _purpose_tier(sentence),
-        any(_contains_term(sentence, term) for term in objects),
+        _on_sheet(sentence),
         _object_in_composition(sentence, objects),
     ) for _position, sentence in sentences]
 
