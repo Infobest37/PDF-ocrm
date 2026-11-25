@@ -1530,6 +1530,130 @@ def prefer_aggregate_order(store: Store, question: str,
     return own + foreign
 
 
+#: Сколько верхних фрагментов просматривает правило формулы назначения (К-41).
+PURPOSE_ORDER_SCAN = 5
+#: Выключатель правила К-41 (замер «до/после»): ``0`` — порядок прежний.
+PURPOSE_ORDER_ENV = "PDFGRAPH_PURPOSE_ORDER"
+
+
+def purpose_order_enabled() -> bool:
+    """Правило К-41 включено? ``PDFGRAPH_PURPOSE_ORDER=0`` — выключено.
+
+    По умолчанию включено. Переменная читается при каждом вызове, как
+    у остальных выключателей поиска: правка видна без перезапуска и не
+    требует правки кода для замера «до».
+    """
+    return os.environ.get(PURPOSE_ORDER_ENV, "1").strip() != "0"
+
+
+#: Служебные слова вопроса для поиска объекта («для чего нужен …»).
+_PURPOSE_QUESTION_STOP = frozenset((
+    "для", "чего", "зачем", "что", "делает", "делают", "такое", "как",
+    "устроен", "устроена", "устроено", "нужен", "нужна", "нужны", "нужно",
+    "назначение", "это", "чем", "отличается", "каким", "образом", "был",
+    "была", "было", "быть", "есть", "сер", "предназначен", "предназначена",
+    "служит", "служат", "используется", "применяется", "является",
+    "работает", "служба", "работа", "применение",
+))
+
+
+def _purpose_object_terms(question: str) -> list[str]:
+    """Основы объекта вопроса для К-41 (без обозначений).
+
+    Обозначения проверяются отдельно признанием гейтов (З↔3, латиница),
+    поэтому сюда не входят; слова сводятся к первой половине (не меньше
+    4 знаков) — так «соединительный хомут» и «хомут» находятся одинаково.
+    """
+    from pdfgraph.norms import _stem
+
+    terms: list[str] = []
+    for token in normalize_for_search(question).split():
+        if token in _PURPOSE_QUESTION_STOP or len(token) < 4:
+            continue
+        if token.isdigit() or "-" in token:
+            continue
+        stem = _stem(token)
+        if stem not in terms:
+            terms.append(stem[:max(4, len(stem) // 2)])
+    return terms
+
+
+def _purpose_promoted(store: Store, question: str,
+                      fragments: list[Fragment],
+                      texts: list[str], terms: list[str],
+                      designators: list[str]) -> list[int]:
+    """Индексы листов назначения (первой группой) среди ``texts``.
+
+    Первый проход (строгое условие владельца) — на листе стоит обозначение
+    вопроса и формула назначения. Второй (мягкая сторона) — формула рядом
+    с объектом на листе; он нужен, когда обозначения на листах выдачи нет
+    вовсе (вопрос без обозначения — «соединительный хомут»): иначе правило
+    молчит, и каталог-лист без описания остаётся лидером.
+    """
+    from pdfgraph.gates import _designator_in_text
+    from pdfgraph.humanize import explain_display_items
+
+    def _formula(fragment: Fragment) -> bool:
+        try:
+            items, purpose_found = explain_display_items(
+                store, question, fragment.document, fragment.page)
+        except (sqlite3.Error, TypeError, ValueError) as error:
+            # Текст листа недоступен — правило молчит, порядок прежний.
+            logger.warning("purpose order skipped (%s p.%s): %s",
+                           getattr(fragment, "document", ""),
+                           getattr(fragment, "page", ""), error)
+            return False
+        return bool(purpose_found and items)
+
+    by_designator = [
+        index for index, text in enumerate(texts)
+        if any(_designator_in_text(text, designator)
+               for designator in designators[:1])
+        and _formula(fragments[index])]
+    if by_designator:
+        return by_designator
+    return [index for index, text in enumerate(texts)
+            if any(term in normalize_for_search(text) for term in terms)
+            and _formula(fragments[index])]
+
+
+def prefer_purpose_order(store: Store, question: str,
+                         fragments: list[Fragment]) -> list[Fragment]:
+    """К-41: лист с формулой назначения — выше листов без неё.
+
+    Решение владельца 25.11.2026: правило решает по ТЕКСТУ листа, а не по
+    ``page_kind``. На вопросе с интентом «назначение» лист, где рядом с
+    объектом вопроса стоит формула назначения («предназначен для»,
+    «служит для», «используется для»; тиры глаголов Г2в), поднимается
+    над листами без такой формулы — в том числе над ``table``. Формула
+    и объект проверяются готовым отбором показа Г2
+    (:func:`pdfgraph.humanize.explain_display_items`): объект вопроса в
+    якоре или рядом с ним, перечисление состава исключено (Г2в п.4).
+
+    Ничего не выбрасывается: состав выдачи, ``snippet`` и ``score``
+    прежние, поэтому цитаты и :func:`pdfgraph.verify.verify_citations`
+    не затрагиваются. Формулы нет ни у одного листа топ-5 — порядок
+    прежний (байт-в-байт); формула уже у лидера — тоже прежний.
+    """
+    if not fragments or question_intent(question) != "назначение":
+        return list(fragments)
+    from pdfgraph.gates import question_designators
+
+    top = fragments[:PURPOSE_ORDER_SCAN]
+    texts = [store.page_text(str(fragment.document), int(fragment.page)) or ""
+             for fragment in top]
+    found = _purpose_promoted(store, question, top, texts,
+                              _purpose_object_terms(question),
+                              question_designators(question))
+    if not found or found == list(range(len(found))):
+        # Формулы нет ни у кого или она уже у лидера — порядок прежний.
+        return list(fragments)
+    promoted = {id(top[index]) for index in found}
+    first = [fragment for fragment in fragments if id(fragment) in promoted]
+    rest = [fragment for fragment in fragments if id(fragment) not in promoted]
+    return first + rest
+
+
 def without_foreign_aggregate(store: Store, question: str,
                               fragments: list[Fragment]) -> list[Fragment]:
     """Убрать из ответа листы чужого агрегата, если есть чем ответить.
@@ -1835,6 +1959,11 @@ def _build_answer_core(
     # К-21: агрегат берётся из составного запроса — иначе слово «двигатель»
     # в исходном вопросе читается как ТВ3-117 и выбор ВСУ не действует.
     fragments = prefer_aggregate_order(store, search_question, fragments)
+    # К-41 (решение владельца 25.11.2026): на вопросе «назначение» лист с
+    # формулой назначения рядом с объектом вопроса — выше листов без неё
+    # (в том числе выше таблиц каталога). Состав выдачи и score прежние.
+    if purpose_order_enabled():
+        fragments = prefer_purpose_order(store, search_question, fragments)
     mode = "rag-fusion" if use_rag_fusion else "обычный поиск"
     synthesis_enabled = bool(
         use_synthesis and llm_settings is not None
