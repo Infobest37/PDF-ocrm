@@ -29,6 +29,8 @@
 
 import re
 
+from pdfprepare.normalize import normalize_for_search
+
 #: OCR-«гребёнка»: 8+ строчных букв из набора {н, е, м, и, ы}.
 _COMB_RE = re.compile(r"[неимы]{8,}")
 #: Точечные заполнители строк: 4+ точки подряд.
@@ -41,6 +43,17 @@ _PRESSURE_UNIT_RE = re.compile(r"\bкг(?:с|о)?\s*/\s*см\s*[?*”\"2]",
                                re.IGNORECASE)
 #: Варианты знака градуса Цельсия → одна форма.
 _CELSIUS_RE = re.compile(r"°\s*[CС]", re.IGNORECASE)
+
+# К-45: обозначение с гомоглифом «З» вместо цифры «3» («ИМ-ЗА» на л.268).
+#: Слово целиком в верхнем регистре/цифрах/разделителях — слово «из-за»
+#: отсекается, «ИМ-ЗА»/«ТВЗ-117» проходят.
+_UPPER_TOKEN_RE = re.compile(r"^[А-ЯЁA-Z][А-ЯЁA-Z0-9/.,-]*$")
+#: Буквенная основа цифрового токена: «им-3а» → «ИМ», «тв3-117» → «ТВ».
+_BASE_RE = re.compile(r"^[А-ЯЁA-Z]+")
+#: Цифровой токен тела индекса: есть хотя бы одна цифра.
+_DIGIT_TOKEN_RE = re.compile(r"^\S*\d\S*$")
+#: Кириллическая «З» — то, что заменяется на цифру «3».
+_KIRILLIC_Z = "З"
 
 
 def clean_search_text(text: str) -> str:
@@ -116,3 +129,85 @@ def clean_search_text_mapped(text: str) -> tuple[str, list[tuple[int, int]]]:
         cleaned = cleaned[:-1]
         spans = spans[:-1]
     return cleaned, spans
+
+
+# --- К-45: гомоглиф «З»/«3» в обозначении -----------------------------------
+
+
+def designator_z_variants(text: str, digit_bases: set[str]) -> list[str]:
+    """Цифровые варианты обозначений с гомоглифом «З» вместо «3» (К-45).
+
+    ``text`` — текст листа до понижения регистра (регистр — опорный
+    признак обозначения), ``digit_bases`` — буквенные основы цифровых
+    токенов корпуса в ВЕРХНЕМ регистре («им-3а» → «ИМ»).
+
+    Токен получает вариант «З→3», если: срезана хвостовая пунктуация,
+    токен целиком прописными/цифрами/разделителями, в нём есть дефис и
+    кириллическая «З», длина ≤ 8 без цифр или ≤ 12 с цифрами, и при
+    этом либо в токене уже есть цифра, либо его основа встречается в
+    ``digit_bases``. Возвращает варианты без повторов, в порядке первого
+    появления. Никакие другие пары («О↔0», «Ч↔4») не порождаются: гейт
+    обозначений их не приравнивает (gates.py:471).
+    """
+    variants: list[str] = []
+    seen: set[str] = set()
+    for raw in text.split():
+        token = raw.strip(".,;:()")
+        if not token or _KIRILLIC_Z not in token:
+            continue
+        if "-" not in token or not _UPPER_TOKEN_RE.match(token):
+            continue
+        has_digit = any(char.isdigit() for char in token)
+        if len(token) > (12 if has_digit else 8):
+            continue
+        if not has_digit:
+            base_match = _BASE_RE.match(token)
+            base = base_match.group(0) if base_match else ""
+            if not base or base not in digit_bases:
+                continue
+        variant = token.replace(_KIRILLIC_Z, "3")
+        if variant != token and variant not in seen:
+            seen.add(variant)
+            variants.append(variant)
+    return variants
+
+
+def digit_bases_from_connection(connection) -> set[str]:
+    """Буквенные основы цифровых токенов тела индекса (К-45).
+
+    Читает ``pages_fts.body`` (индекс уже нормализован: нижний регистр)
+    и возвращает основы в ВЕРХНЕМ регистре. Нужна при переиндексации:
+    триггер «основа встречается в цифровом токене» требует знания
+    корпуса.
+    """
+    bases: set[str] = set()
+    for (body,) in connection.execute("SELECT body FROM pages_fts"):
+        if not body:
+            continue
+        for token in body.split():
+            if not _DIGIT_TOKEN_RE.match(token):
+                continue
+            base_match = _BASE_RE.match(token.upper())
+            if base_match:
+                bases.add(base_match.group(0))
+    return bases
+
+
+def search_body(text: str, digit_bases: set[str] | None = None) -> str:
+    """Тело поискового индекса ``pages_fts.body`` (Ф1.11 + К-45).
+
+    Основная часть — ``normalize_for_search(clean_search_text(text))``,
+    как было до К-45. Затем к ней ДОПИСЫВАЮТСЯ цифровые варианты
+    обозначений (:func:`designator_z_variants`), по одному на вхождение:
+    частота варианта повторяет частоту токена, BM25 не искажается.
+    Исходные токены остаются на месте — правило аддитивно, ни одно
+    прежнее совпадение не исчезает. ``pages.text`` не меняется: цитаты
+    и проверка цитат берутся только оттуда.
+    """
+    body = normalize_for_search(clean_search_text(text))
+    if not digit_bases:
+        return body
+    variants = designator_z_variants(clean_search_text(text), digit_bases)
+    if not variants:
+        return body
+    return f"{body} {normalize_for_search(' '.join(variants))}"

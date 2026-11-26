@@ -22,10 +22,10 @@ import sys
 
 from pdfprepare.codes import normalize_code, system_of
 from pdfprepare.models import DocResult, PageInfo
-from pdfprepare.normalize import normalize_for_search, normalize_part_number
+from pdfprepare.normalize import normalize_part_number
 from pdfprepare.quality import rescan_component, service_component
 from pdfgraph.store import Store
-from pdfgraph.textclean import clean_search_text
+from pdfgraph.textclean import search_body
 
 #: Longest page-text-derived label kept for codes missing from the registry.
 _MAX_LABEL_CHARS = 120
@@ -253,8 +253,11 @@ def build(
                 system_code, subsystem_code,
                 # Ф1.11: поисковый текст чистится (заполнители и OCR-мусор);
                 # pages.text остаётся дословным, verify не затронут.
+                # К-45: листы идут по одному, основ корпуса ещё нет — здесь
+                # работает только триггер «есть цифра»; полный вариант (в т.ч.
+                # «ИМ-ЗА» → «им-3а») применяет обязательный reindex-text.
                 page.full_text,
-                normalize_for_search(clean_search_text(page.full_text)),
+                search_body(page.full_text),
             )
             _mark_page_flags(store, doc_key, page)
 
