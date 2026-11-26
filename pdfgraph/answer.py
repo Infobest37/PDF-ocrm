@@ -462,6 +462,77 @@ def _param_norm_deeper_hits(store: Store, question: str, param_name: str,
     return found
 
 
+def _param_node_pages(store: Store, question: str, searched: list) -> list[int]:
+    """К-49: листы топ-3, которые знают предмет вопроса (без единицы класса).
+
+    Предмет — узел из замкнутого списка систем (``_PARAM_SYSTEM_STEMS``)
+    либо слово вопроса длиной ≥4 букв, не входящее в служебный список
+    ``_PARAM_WORDS``/``_COMPOSITION_WORDS`` (класс параметра и слова
+    «входит/состоит/является» предметом узла не считаются). Лист знает
+    предмет, если в его тексте есть основа хотя бы одного такого слова
+    (сравнение по началу: «расходный» ↔ «расходного», «бак» ↔ «бака»).
+    Живой случай: «Что входит в расходный бак?» — слово «расход» в нём
+    имя бака, а не просьба о норме расхода; листы 231/244/236 знают
+    «расходн» и «бак», слово «входит» на них отсутствует.
+    """
+    lowered = question.lower()
+    stems = [stem for stem, _nom, _acc in _PARAM_SYSTEM_STEMS
+             if stem in lowered]
+    # Служебные слова и класс параметра вопрос назвал сам; предмет — слово
+    # вопроса длиной ≥4 букв, которого нет в служебном списке.
+    words = [word for word in re.findall(r"[а-яё]{4,}", lowered)
+             if word not in _PARAM_WORDS and word not in _COMPOSITION_WORDS]
+    if not stems and not words:
+        return []
+    found: list[int] = []
+    for index, fragment in enumerate(searched):
+        text = _param_page_text(store, fragment.document, fragment.page)
+        if not text:
+            continue
+        page_lower = text.lower()
+        if stems:
+            if all(stem in page_lower for stem in stems):
+                found.append(index)
+            continue
+        if any(word[:5] in page_lower for word in words):
+            found.append(index)
+    return found
+
+
+#: К-49: вопрос о состав/назначении узла («что входит в …», «состоит из …»)
+#: — ответ даёт цитата листа, числа параметра в нём может не быть вовсе.
+_COMPOSITION_RE = re.compile(
+    r"(?<![а-яё])что\s+(?:входит|включает|составляет|находится)|"
+    r"(?<![а-яё])входит\s+в\s+(?<![а-яё])|"
+    r"(?<![а-яё])(?:включает|состоит\s+из)(?![а-яё])")
+#: К-49: вопрос прямо о норме параметра — правило состава не применяется,
+#: даже если в нём есть «входит» (ловушка «какие нормы давления … входит»).
+_PARAM_NORM_WORD_RE = re.compile(
+    r"(?<![а-яё])(?:норм\w*|допустим\w*|значени\w*|величин\w*|"
+    r"предел\w*|должн\w*|должен|должна|должно)(?![а-яё])")
+#: К-49: служебные слова вопроса о составе — предметом узла не считаются
+#: («что ВХОДИТ в бак»: слово «входит» на листе не встречается никогда).
+_COMPOSITION_WORDS = frozenset({
+    "входит", "входят", "входа", "входе", "включает", "включают",
+    "состоит", "составляют", "находится", "находятся", "является",
+    "относятся", "относится", "какие", "какой", "какая", "какое", "этого",
+    "вертолета", "вертолёта", "можно"})
+
+
+def _composition_question(question: str) -> bool:
+    """К-49: вопрос о состав/назначении узла, а не о норме параметра.
+
+    «Что входит в расходный бак?», «что входит в дублирующую
+    гидросистему?» — ответ на такой вопрос цитата листа даёт, числа
+    параметра в нём может не быть вовсе. Вопрос о норме («какие нормы
+    давления …», «сколько масла …») — не состав.
+    """
+    lowered = question.lower()
+    if _PARAM_NORM_WORD_RE.search(lowered):
+        return False
+    return bool(_COMPOSITION_RE.search(lowered))
+
+
 def param_norm_verdict(store: Store, question: str, fragments: list) -> str:
     """Ф2.10: «нормы не нашёл» для вопроса о параметре; иначе пустая строка.
 
@@ -527,6 +598,19 @@ def param_norm_verdict(store: Store, question: str, fragments: list) -> str:
         # листе, который знает слова вопроса помимо параметра («главном»):
         # карточка дефекта нормой не становится. Глубина ограничена —
         # проверка не превращается в поиск по всей базе.
+        # К-49 (Н-3): вопрос о состав/назначении, где слово параметра —
+        # имя узла («Что входит в расходный бак?» → «расход»). Гейт молчит,
+        # только если лист топ-3 знает предмет вопроса, а число с единицей
+        # класса не нашлось ни на одном листе топ-3. Вопрос о норме
+        # («какие нормы расхода», «каков максимальный расход») правилом не
+        # считается — отказ остаётся прежним.
+        if _composition_question(question):
+            node_pages = _param_node_pages(store, question, searched)
+            if node_pages:
+                logger.info("Н-3 (К-49): %s — вопрос о состав/назначении "
+                            "без нормы (лист л. %s), гейт молчит",
+                            param_name, searched[node_pages[0]].page)
+                return ""
         deeper = _param_norm_deeper_hits(store, question, param_name,
                                          patterns, fragments)
         if deeper:
