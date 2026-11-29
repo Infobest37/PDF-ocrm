@@ -46,6 +46,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from pdfgraph.answer import Answer, build_answer
+from pdfgraph.corrections import apply_memory
 from pdfgraph.cli import _base_aircraft_type, _evidence_rows
 from pdfgraph.humanize import (explain_display, is_explain_question,
                                value_display)
@@ -329,6 +330,11 @@ def create_app(store_path: str, pdf_dir: str | None = None,
                       else (ask(store, query, aircraft_type, engine)
                             if engine and ask is _PRODUCTION_ASK
                             else ask(store, query, aircraft_type)))
+            # К-59: память исправлений — отзыв «Это не то» с правильным
+            # листом поднимает этот лист при повторном вопросе; журнала
+            # нет или лист-фантом — ответ не меняется.
+            if not session_lost:
+                answer = apply_memory(store, store_path, query, answer)
             checks_ok = all(check.ok for check in
                             verify_citations(answer, store))
             citations = _citation_rows(answer, store)

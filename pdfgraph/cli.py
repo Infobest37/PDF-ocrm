@@ -62,6 +62,7 @@ import sys
 from datetime import datetime
 
 from pdfgraph.answer import Answer, build_answer
+from pdfgraph.corrections import apply_memory
 from pdfgraph.query import ROLE_LABELS
 from pdfgraph.build import (
     auto_embeddings,
@@ -582,6 +583,9 @@ def _cmd_ask(args: argparse.Namespace) -> int:
             engine = None
         answer = build_answer(store, question, args.aircraft_type,
                               search_mode=args.search_mode, engine=engine)
+        # К-59: память исправлений — отзыв инженера (feedback.jsonl)
+        # поднимает запомненный лист; журнала нет — ответ не меняется.
+        answer = apply_memory(store, str(store_path), question, answer)
         checks = verify_citations(answer, store)
         # Печать идёт до закрытия store: текстовый рендер проверяет
         # store.is_continuation у листов-продолжений, процитированных
