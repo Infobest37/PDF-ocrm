@@ -118,12 +118,41 @@ def test_memory_lifts_sheet_over_answer(tmp_path):
             (FX_DOCUMENT, 12)
         assert FX_TEXT_12 in lifted.claims[0].text
         assert lifted.claims[0].answer_text.startswith(MARKER)
-        # Старый пункт не потерян: его evidence указывает на лист 47.
-        assert len(lifted.claims) == 2
-        old = lifted.claims[1]
-        assert lifted.fragments[old.evidence[0]].page == 47
+        # Ошибочный ответ убран: осталась только цитата с запомненного
+        # листа — старые пункты внизу не мозолят глаз (живая приёмка
+        # 29.11: «ответ выглядит не красиво и не понятно»).
+        assert len(lifted.claims) == 1
+        assert len(lifted.fragments) == 1
         checks = verify_citations(lifted, store)
         assert all_verified(checks)
+    finally:
+        store.close()
+
+
+def test_memory_window_wide_and_display_cleaned(tmp_path):
+    """Окно цитаты шире 600 знаков; показ склеивает OCR-переносы
+    «сиг-\\nнал» → «сигнал» (claim.text при этом дословный)."""
+    from pdfprepare.normalize import normalize_for_search
+
+    store, db_path = make_store(tmp_path)
+    try:
+        body = "ДЕФЕКТ 01. ОТСУТСТВУЕТ НАПРЯЖЕНИЕ.\n" + \
+            "Проверьте цепь пита-\nния. " + "Длинный текст таблицы. " * 80
+        store.upsert_page(FX_DOCUMENT, 50, "Ми-8МТВ", "024.00.00", "",
+                          body, normalize_for_search(body))
+        write_feedback(db_path, [{
+            "question": "вопрос про дефект",
+            "correct_sheet": f"{FX_DOCUMENT} л. 50",
+            "comment": "таблица на этом листе"}])
+        lifted = apply_memory(store, db_path, "вопрос про дефект",
+                              make_answer())
+        claim = lifted.claims[0]
+        assert len(claim.text) > 600  # окно шире прежнего
+        assert "пита-\nния" in claim.text  # цитата дословная
+        assert "питания" in claim.answer_text  # показ склеен
+        assert "пита-\nния" not in claim.answer_text
+        assert "таблица на этом листе" in claim.answer_text  # комментарий
+        assert all_verified(verify_citations(lifted, store))
     finally:
         store.close()
 

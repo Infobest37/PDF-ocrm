@@ -41,7 +41,9 @@ _CORRECT_SHEET_RE = re.compile(
 _COMMENT_PAGE_RE = re.compile(r"(?:страниц\w*|лист|л\.)\s*(\d+)")
 
 #: Сколько символов дословного текста листа несёт цитата памяти.
-_SNIPPET_LEN = 600
+#: 1200 — на листах-таблицах дефектов действия («Замените
+#: предохранитель…») идут ниже заголовка дефекта (живая приёмка 29.11).
+_SNIPPET_LEN = 1200
 
 
 @dataclass
@@ -128,6 +130,15 @@ def _anchor_window(text: str) -> tuple[str, int, int]:
     return text[start:end], start, end
 
 
+def _display_clean(text: str) -> str:
+    """Показ цитаты памяти: склеены OCR-переносы «сиг-\\nнал» → «сигнал»,
+    пустые строки убраны. Только для answer_text — Claim.text (цитата
+    для проверки) остаётся дословным срезом листа."""
+    glued = re.sub(r"-\s*\n\s*", "", text)
+    lines = [line.strip() for line in glued.splitlines()]
+    return "\n".join(line for line in lines if line)
+
+
 def apply_correction(store: Store, question: str, answer: Answer,
                      correction: Correction) -> Answer:
     """Запомненный лист — лидером с дословной цитатой и пометкой.
@@ -159,31 +170,23 @@ def apply_correction(store: Store, question: str, answer: Answer,
                         snippet=snippet, char_start=start, char_end=end,
                         score=leader_score, kind="text")
 
-    kept = [f for f in answer.fragments
-            if (f.document, f.page) != (document, page)]
-    index_map: dict[int, int] = {}
-    kept_index = 0
-    for old_index, old in enumerate(answer.fragments):
-        if (old.document, old.page) == (document, page):
-            continue
-        index_map[old_index] = 1 + kept_index
-        kept_index += 1
-
-    from pdfgraph.humanize import lead_paragraph
-
-    paragraph, _fallback = lead_paragraph(store, question, fragment)
     note = (f"{MARKER}: правильный лист — {document}, лист {page}.")
-    first = Claim(text=snippet, evidence=[0],
-                  answer_text=f"{note}\n{paragraph or snippet}")
-    claims = [first]
-    for claim in answer.claims:
-        evidence = [index_map[i] for i in claim.evidence if i in index_map]
-        if evidence:
-            claims.append(Claim(text=claim.text, evidence=evidence,
-                                answer_text=claim.answer_text))
-    return Answer(question=answer.question, claims=claims[:3],
-                  fragments=[fragment] + kept, refusal=False, reason="",
-                  neighbors=collect_neighbors(store, [fragment] + kept),
+    if correction.comment:
+        note += f" Комментарий инженера: {correction.comment}"
+    # Показ — очищенное окно листа (переносы склеены, пустые строки
+    # убраны); якорь окна уже стоит на формуле назначения или на начале
+    # листа-дефекта. lead_paragraph не подходит: на таблице дефектов он
+    # брал только заголовок-симптом (слова вопроса), а действия
+    # («Замените предохранитель…») терялись — живая приёмка 29.11.
+    # Цитата (Claim.text) при этом дословная.
+    claims = [Claim(text=snippet, evidence=[0],
+                    answer_text=f"{note}\n{_display_clean(snippet)}")]
+    # Ошибочные пункты убираем целиком: инженер указал, что правильный
+    # ответ — этот лист, а старый текст внизу только путает (живая
+    # приёмка 29.11). Соседние листы считаются по запомненному листу.
+    return Answer(question=answer.question, claims=claims,
+                  fragments=[fragment], refusal=False, reason="",
+                  neighbors=collect_neighbors(store, [fragment]),
                   applicability_warning=answer.applicability_warning)
 
 
