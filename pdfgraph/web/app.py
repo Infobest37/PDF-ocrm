@@ -340,6 +340,7 @@ def create_app(store_path: str, pdf_dir: str | None = None,
             # нет ключа или любой сбой → обычный экстрактивный показ.
             formulation = ""
             formulation_model = ""
+            model_notice = ""
             if not session_lost and not answer.refusal \
                     and not answer.clarification \
                     and not getattr(answer, "engine_choice", None) \
@@ -353,6 +354,14 @@ def create_app(store_path: str, pdf_dir: str | None = None,
                         settings=model_settings) or ""
                     if formulation:
                         formulation_model = model_settings.model
+                    else:
+                        # К-63: ключ задан, а вызов упал — сказать об этом
+                        # явно, иначе обычный ответ неотличим от
+                        # «модели просто нет».
+                        model_notice = (
+                            f"Модель ({model_settings.model}) не ответила"
+                            " (сбой вызова или таймаут) — показан обычный"
+                            " ответ по правилам.")
             checks_ok = all(check.ok for check in
                             verify_citations(answer, store))
             citations = _citation_rows(answer, store)
@@ -387,7 +396,8 @@ def create_app(store_path: str, pdf_dir: str | None = None,
                               f"{formulation}"}] if formulation else []
                 ) + [
                     {"text": claim.answer_text or claim.text}
-                    for claim in answer.claims],
+                    for claim in answer.claims
+                ] + ([{"text": model_notice}] if model_notice else []),
                 "citations": citations,
                 "techcard_missing": list(getattr(
                     answer, "techcard_missing", [])),

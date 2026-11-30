@@ -947,6 +947,13 @@ _WEB_MODEL_SYSTEM_PROMPT = (
 _WEB_QUOTE_RE = re.compile(r"«([^»]+)»|\"([^\"]{3,})\"")
 _WEB_SQUASH_RE = re.compile(r"[\s\-–—]+")
 
+#: К-63: пометка только на длинных цитатах — короткие обозначения
+#: («ИН-4») машинная проверка не трогает.
+_WEB_QUOTE_MIN_CHARS = 30
+
+#: К-63: служебная фраза модели пометки не получает.
+_WEB_ABSENT_PHRASE = "в предоставленных листах"
+
 
 @dataclass
 class WebModelSettings:
@@ -979,14 +986,19 @@ def _web_squash(text: str) -> str:
 
 
 def _mark_unverified_quotes(prose: str, pool_squashed: str) -> str:
-    """Каждая цитата «…»/\"…\" проверяется вхождением в текст листов;
-    не найденная дословно получает пометку ``WEB_MODEL_UNVERIFIED``."""
+    """Каждая цитата «…»/\"…\" от 30 знаков проверяется вхождением в
+    текст листов; не найденная дословно получает пометку
+    ``WEB_MODEL_UNVERIFIED``. Короткие цитаты-обозначения и служебная
+    фраза «В предоставленных листах ответа нет» пометки не получают
+    (К-63)."""
     parts: list[str] = []
     last = 0
     marked = False
     for match in _WEB_QUOTE_RE.finditer(prose):
         quote = (match.group(1) or match.group(2) or "").strip()
-        if len(quote) < 3 or _web_squash(quote) in pool_squashed:
+        if len(quote) < _WEB_QUOTE_MIN_CHARS \
+                or _WEB_ABSENT_PHRASE in normalize_for_search(quote) \
+                or _web_squash(quote) in pool_squashed:
             continue
         parts.append(prose[last:match.end()])
         parts.append(f" {WEB_MODEL_UNVERIFIED}")
