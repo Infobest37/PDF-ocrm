@@ -38,12 +38,14 @@ import re
 import time
 from typing import TYPE_CHECKING
 from collections.abc import Callable
+from dataclasses import dataclass
 import urllib.request
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
 
 from pdfprepare.codes import normalize_code
+from pdfprepare.normalize import normalize_for_search
 from pdfgraph.gates import (
     _designator_in_text,
     _number_in_text,
@@ -581,15 +583,26 @@ def rag_search(store: Store, question: str, aircraft_type: str | None = None,
 
 
 _SYNTHESIS_SYSTEM_PROMPT = (
-    "Ты помощник инженера по технической документации вертолёта Ми-8МТВ. "
-    "Отвечай только на основе переданных фрагментов. Не додумывай факты. "
+    "Ты инженер по технической документации вертолёта Ми-8МТВ. Отвечай "
+    "только на основе переданных фрагментов страниц. Не додумывай факты. "
+    "Структура answer (в этом порядке, без вводных фраз):\n"
+    "1) первая строка — прямой ответ на вопрос одной фразой: значение, "
+    "действие или «нет подтверждений»;\n"
+    "2) далее — шаги или условия списком, по одному действию на строку, "
+    "если вопрос про порядок работы;\n"
+    "3) в конце — ограничения, которые прямо названы в документах.\n"
+    "Не пересказывай оглавление, колонтитулы, шапки и название документа. "
+    "Не добавляй выводов, оценок и рекомендаций от себя. "
+    "Любое число, единицу измерения и обозначение пиши ровно так, как они "
+    "стоят в фрагменте: значения, которых нет в фрагментах, запрещены. "
+    "Если фрагменты частично отвечают на вопрос, "
+    "дай только подтверждённую часть и обозначь ограничение. "
     "Верни только JSON вида {\"answer\": str, \"citations\": "
     "[{\"document\": str, \"page\": int, \"snippet\": str}]}. "
-    "В snippet копируй дословную выдержку из соответствующего фрагмента. "
-    "Если фрагменты частично отвечают на вопрос, дай только подтверждённую "
-    "часть и обозначь ограничение. Если ответа нет и фрагменты совсем не "
-    "по теме, answer должен быть «нет подтверждений», а citations — пустым "
-    "списком."
+    "В snippet копируй дословную выдержку из соответствующего фрагмента; "
+    "на каждый пункт answer — своя цитата. Если ответа нет и фрагменты "
+    "совсем не по теме, answer должен быть «нет подтверждений», "
+    "а citations — пустым списком."
 )
 
 _ANSWERABILITY_SYSTEM_PROMPT = (
@@ -891,3 +904,159 @@ def synthesize_answer(store: Store, question: str,
             reason = f"LLM недоступен: {exc}"
         return {"answer": "", "citations": [], "refusal": True,
                 "reason": reason}
+
+
+# --- К-61: формулировка модели для веба --------------------------------------
+#
+# Модель (ml.km00.ru) ТОЛЬКО формулирует ответ по топ-листам выдачи —
+# поиск, цитаты, отказы и уточнения остаются на правилах (решение Р2:
+# модель не ищет и не судит). Любой сбой (нет ключа, таймаут, ошибка
+# сервера) → None → веб показывает обычный экстрактивный ответ
+# (инвариант .clinerules §1 п. 5). Ключ — только из переменной
+# окружения, в код и файлы не пишется.
+
+#: Сервер и модель по умолчанию (решение владельца 30.11.2026, вариант
+#: A): по пробнику К-58 (reports/rag_probe_k58.md) deepseek дал 33/42
+#: цитаты дословно за 4,1 с против 32/45 и 4,4 с у glm-5.3-flash.
+WEB_MODEL_DEFAULT_URL = "https://ml.km00.ru:8443/v1"
+WEB_MODEL_DEFAULT_NAME = "deepseek-v4.1-flash:1017"
+
+#: Пометка цитаты модели, не найденной дословно в тексте листа (К-28).
+WEB_MODEL_UNVERIFIED = "[НЕ ПОДТВЕРЖДЕНО]"
+
+_WEB_MODEL_KEY_ENV = "PDFGRAPH_WEB_MODEL_KEY"
+_WEB_MODEL_URL_ENV = "PDFGRAPH_WEB_MODEL_URL"
+_WEB_MODEL_NAME_ENV = "PDFGRAPH_WEB_MODEL_NAME"
+
+#: Контекст формулировки: до 4 топ-листов × 3500 знаков (пробник К-58).
+_WEB_MODEL_MAX_PAGES = 4
+_WEB_MODEL_PAGE_CHARS = 3500
+
+#: Системный промпт пробника К-58: ответ только по выдержкам, каждое
+#: утверждение — с дословной цитатой в «…» и источником.
+_WEB_MODEL_SYSTEM_PROMPT = (
+    "Ты — инженер по технической эксплуатации вертолёта Ми-8МТВ. "
+    "Отвечай на вопрос ТОЛЬКО по приведённым ниже выдержкам из документации. "
+    "Дай короткий чёткий ответ по существу вопроса (2–6 предложений). "
+    "Каждое ключевое утверждение подкрепляй дословной цитатой из выдержки "
+    "в кавычках «...» и указывай источник в скобках: (документ, лист N). "
+    "Если в выдержках ответа нет — честно напиши "
+    "«В предоставленных листах ответа нет», ничего не выдумывай."
+)
+
+_WEB_QUOTE_RE = re.compile(r"«([^»]+)»|\"([^\"]{3,})\"")
+_WEB_SQUASH_RE = re.compile(r"[\s\-–—]+")
+
+#: К-63: пометка только на длинных цитатах — короткие обозначения
+#: («ИН-4») машинная проверка не трогает.
+_WEB_QUOTE_MIN_CHARS = 30
+
+#: К-63: служебная фраза модели пометки не получает.
+_WEB_ABSENT_PHRASE = "в предоставленных листах"
+
+
+@dataclass
+class WebModelSettings:
+    """Настройки слоя формулировки из переменных окружения (К-61)."""
+
+    api_key: str
+    base_url: str = WEB_MODEL_DEFAULT_URL
+    model: str = WEB_MODEL_DEFAULT_NAME
+    temperature: float = 0.2
+    max_tokens: int = 2500
+
+
+def web_model_settings() -> WebModelSettings | None:
+    """Настройки из окружения; без ключа слой выключен (None)."""
+    key = os.environ.get(_WEB_MODEL_KEY_ENV, "").strip()
+    if not key:
+        return None
+    return WebModelSettings(
+        api_key=key,
+        base_url=(os.environ.get(_WEB_MODEL_URL_ENV, "").strip()
+                  or WEB_MODEL_DEFAULT_URL),
+        model=(os.environ.get(_WEB_MODEL_NAME_ENV, "").strip()
+               or WEB_MODEL_DEFAULT_NAME),
+    )
+
+
+def _web_squash(text: str) -> str:
+    """Сравнение без пробелов и дефисов: OCR-перенос «сиг- нал» слипается."""
+    return _WEB_SQUASH_RE.sub("", normalize_for_search(text))
+
+
+def _mark_unverified_quotes(prose: str, pool_squashed: str) -> str:
+    """Каждая цитата «…»/\"…\" от 30 знаков проверяется вхождением в
+    текст листов; не найденная дословно получает пометку
+    ``WEB_MODEL_UNVERIFIED``. Короткие цитаты-обозначения и служебная
+    фраза «В предоставленных листах ответа нет» пометки не получают
+    (К-63)."""
+    parts: list[str] = []
+    last = 0
+    marked = False
+    for match in _WEB_QUOTE_RE.finditer(prose):
+        quote = (match.group(1) or match.group(2) or "").strip()
+        if len(quote) < _WEB_QUOTE_MIN_CHARS \
+                or _WEB_ABSENT_PHRASE in normalize_for_search(quote) \
+                or _web_squash(quote) in pool_squashed:
+            continue
+        parts.append(prose[last:match.end()])
+        parts.append(f" {WEB_MODEL_UNVERIFIED}")
+        last = match.end()
+        marked = True
+    if not marked:
+        return prose
+    parts.append(prose[last:])
+    return "".join(parts)
+
+
+def formulate_answer(store: Store, question: str,
+                     fragments: list[Fragment],
+                     settings: WebModelSettings | None = None) -> str | None:
+    """Формулировка модели по топ-листам выдачи; None при любом сбое.
+
+    Цитаты в тексте машинно проверены по ``pages.text`` (нормализованное
+    вхождение со склейкой OCR-переносов); неподтверждённые помечены
+    ``WEB_MODEL_UNVERIFIED``. Модель не ищет и не судит: отказ и
+    уточнение сюда не приходят (их решают правила).
+    """
+    if settings is None:
+        settings = web_model_settings()
+    if settings is None or not fragments:
+        return None
+    pages: list[dict] = []
+    seen: set[tuple[str, int]] = set()
+    for fragment in fragments:
+        key = (fragment.document, fragment.page)
+        if key in seen:
+            continue
+        seen.add(key)
+        text = store.page_text(fragment.document, fragment.page)
+        if not text.strip():
+            continue
+        pages.append({"document": fragment.document,
+                      "page": fragment.page,
+                      "text": text[:_WEB_MODEL_PAGE_CHARS]})
+        if len(pages) >= _WEB_MODEL_MAX_PAGES:
+            break
+    if not pages:
+        return None
+    excerpts = "\n\n".join(
+        f"--- Выдержка {i + 1}: {p['document']}, лист {p['page']} ---\n"
+        f"{p['text']}" for i, p in enumerate(pages))
+    messages = [
+        {"role": "system", "content": _WEB_MODEL_SYSTEM_PROMPT},
+        {"role": "user",
+         "content": f"Вопрос: {question}\n\nВыдержки из документации:\n"
+                    f"{excerpts}"},
+    ]
+    try:
+        prose = _call_llm(settings, messages).strip()
+    except Exception as exc:
+        logger.debug("К-61: формулировка не удалась question=%r error=%s",
+                     question, exc)
+        return None
+    if not prose:
+        return None
+    pool = _web_squash("\n".join(p["text"] for p in pages))
+    return _mark_unverified_quotes(prose, pool)

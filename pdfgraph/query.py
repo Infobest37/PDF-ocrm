@@ -53,6 +53,10 @@ from pdfgraph.store import Store
 SNIPPET_CHARS = 200
 #: Preferred number of original-text characters kept before the match.
 SNIPPET_LEAD = 60
+#: К-27: на сколько символов окно может сдвинуть край к границе слова.
+BOUNDARY_TOLERANCE = 40
+#: К-27: знаки, на которых считаем слово законченным (пробел — отдельно).
+SNIPPET_BOUNDARY_CHARS = ".!?;:"
 #: Score multiplier for the tolerant OR retry of the text branch (fix round 1).
 OR_PENALTY = 0.8
 #: Score multiplier for the broader FTS5 token-prefix retry.
@@ -205,13 +209,50 @@ def _match_span(norm: str, spans: list[tuple[int, int]], query: str) -> tuple[in
     return None
 
 
+def _extend_to_word_end(text: str, pos: int, forward: bool) -> int:
+    """К-27: сдвинуть границу окна к ближайшему разделителю слова.
+
+    ``forward=True`` идёт к концу слова (граница окна справа), ``False`` —
+    к началу слова (граница слева). Разделитель — пробел, знак из
+    :data:`SNIPPET_BOUNDARY_CHARS` или конец строки/страницы, то есть
+    место, где документ сам разорвал строку (в OCR-тексте перенос слова
+    выглядит как «подшипниково\\nго»). Если разделителя в пределах
+    :data:`BOUNDARY_TOLERANCE` нет, граница остаётся как была: дословность
+    среза важнее красоты.
+    """
+    limit = BOUNDARY_TOLERANCE
+    step = 1 if forward else -1
+    pos_ = pos
+    while 0 < pos_ < len(text) and limit > 0:
+        char = text[pos_]
+        if char.isspace() or char in SNIPPET_BOUNDARY_CHARS:
+            # Справа разделитель включается в срез, чтобы слово не
+            # оборвалось на последней букве.
+            return pos_ if forward else pos_ + 1
+        pos_ += step
+        limit -= 1
+    return pos
+
+
 def _window(text: str, match: tuple[int, int] | None) -> tuple[str, int, int]:
-    """200-character slice of ``text`` centered on ``match`` (or from 0)."""
+    """200-символьный срез ``text`` вокруг ``match``, по границам слов.
+
+    К-27: края окна сдвигаются к ближайшему пробелу, знаку конца
+    предложения (:data:`SNIPPET_BOUNDARY_CHARS`) или концу строки (в
+    OCR-тексте перенос слова — это конец строки) в пределах
+    :data:`BOUNDARY_TOLERANCE` символов; поэтому длина окна лежит в
+    пределах ``SNIPPET_CHARS ± BOUNDARY_TOLERANCE`` (сдвиг внутрь
+    укорачивает окно на длину слова — не больше допуска). Совпадение и
+    :data:`SNIPPET_LEAD` символов перед ним остаются в срезе, а инвариант
+    ``text[char_start:char_end] == snippet`` сохраняется.
+    """
     if match is None:
         start = 0
     else:
         start = max(0, min(match[0] - SNIPPET_LEAD, max(0, len(text) - SNIPPET_CHARS)))
     end = min(start + SNIPPET_CHARS, len(text))
+    start = _extend_to_word_end(text, start, forward=False)
+    end = _extend_to_word_end(text, end, forward=True)
     return text[start:end], start, end
 
 

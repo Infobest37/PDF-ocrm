@@ -28,9 +28,19 @@ does not duplicate the payload per target.
 """
 
 import os
+import re
 
 #: Repository root (directory containing this spec and the pdfgraph package).
 _ROOT = os.path.abspath(SPECPATH)
+
+#: PyQt5 подставляет ``PyQt5\Qt5\bin`` в ``PATH`` при импорте (в Analysis-
+#: подпроцессе тоже) — а там лежит CRT 14.26 от 2020 года. Windows ищет CRT
+#: через PATH раньше System32, поэтому ``onnxruntime.dll`` (2026) получает
+#: рядом старый ``msvcp140`` и падает с access violation. Файлы переименованы
+#: один раз вручную; список нужен только для исключения из бандла, чтобы
+#: сборка не несла старую CRT рядом с новыми пакетами.
+_CRT_RE = re.compile(r"^(vcruntime140|vcruntime140_1|msvcp140|msvcp140_1|"
+                     r"msvcp140_2|concrt140)\.dll$", re.IGNORECASE)
 
 #: Windowed entry point (pdfgraph.gui.app:main behind ``__main__`` guard).
 _GUI_ENTRY = os.path.join(_ROOT, "pdfgraph", "gui", "app.py")
@@ -67,6 +77,31 @@ def _scripts_without(*entry_scripts):
     return [entry for entry in a.scripts
             if not entry[1]
             or os.path.normcase(os.path.normpath(entry[1])) not in drop]
+
+
+def _drop_bundled_crt(binaries):
+    """Убрать CRT из ``PyQt5\\Qt5\\bin`` из payload (см. :data:`_CRT_RE`).
+
+    Пакет ``PyQt5-Qt5`` приносит msvcp140/vcruntime140 версии 14.26; рядом с
+    ``capi\\onnxruntime.dll`` такая пара падает на импорте. Системные CRT
+    новее и уже загружены интерпретатором, поэтому берём их из System32.
+    Возвращает новый TOC без изменений остальных записей.
+    """
+    kept = []
+    dropped = []
+    for entry in binaries:
+        source = entry[1] if len(entry) > 1 else ""
+        if source and _CRT_RE.match(os.path.basename(source)):
+            dropped.append(source)
+        else:
+            kept.append(entry)
+    if dropped:
+        print(f"[pdfgraph.spec] исключены старые CRT из бандла: "
+              f"{', '.join(sorted(os.path.basename(p) for p in dropped))}")
+    return kept
+
+
+a.binaries = _drop_bundled_crt(a.binaries)
 
 
 pyz = PYZ(a.pure)

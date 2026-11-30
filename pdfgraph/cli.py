@@ -62,6 +62,7 @@ import sys
 from datetime import datetime
 
 from pdfgraph.answer import Answer, build_answer
+from pdfgraph.corrections import apply_memory
 from pdfgraph.query import ROLE_LABELS
 from pdfgraph.build import (
     auto_embeddings,
@@ -582,6 +583,9 @@ def _cmd_ask(args: argparse.Namespace) -> int:
             engine = None
         answer = build_answer(store, question, args.aircraft_type,
                               search_mode=args.search_mode, engine=engine)
+        # К-59: память исправлений — отзыв инженера (feedback.jsonl)
+        # поднимает запомненный лист; журнала нет — ответ не меняется.
+        answer = apply_memory(store, str(store_path), question, answer)
         checks = verify_citations(answer, store)
         # Печать идёт до закрытия store: текстовый рендер проверяет
         # store.is_continuation у листов-продолжений, процитированных
@@ -996,19 +1000,23 @@ def _cmd_reindex_text(args: argparse.Namespace) -> int:
     pages.text не меняется (цитаты дословные), OCR не запускается,
     векторы не пересчитываются; идемпотентно.
     """
-    from pdfgraph.textclean import clean_search_text
-
-    from pdfprepare.normalize import normalize_for_search
+    from pdfgraph.textclean import digit_bases_from_connection, search_body
 
     store = Store(args.store_path)
     try:
         rows = store._connection.execute(
             "SELECT document, page, text FROM pages "
             "ORDER BY document, page").fetchall()
+        # К-45: триггер «основа встречается в цифровом токене» требует
+        # знания корпуса — основы собираются по текущему индексу до
+        # перезаписи тела (переиндексация идемпотентна: тело всегда
+        # строится от pages.text заново).
+        digit_bases = digit_bases_from_connection(store._connection)
         for document, page, text in rows:
             # Ф1.11: чистка мусора. pages.text не меняется, OCR и
-            # векторы не запускаются.
-            body = normalize_for_search(clean_search_text(text))
+            # векторы не запускаются. К-45: в тело дописываются цифровые
+            # варианты обозначений с OCR-«З».
+            body = search_body(text, digit_bases)
             store.reindex_search_body(document, page, body)
     finally:
         store.close()

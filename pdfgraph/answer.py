@@ -32,7 +32,9 @@ from pdfgraph.query import (
     vector_search,
 )
 from pdfgraph.techcard_card import TechCard, collect_techcards
+from pdfgraph.norms import _PROC_WINDOW_RE
 from pdfgraph.store import Store
+from pdfgraph.textclean import clean_search_text
 from pdfprepare.normalize import normalize_for_search
 
 #: Stage-2 diagnostics: the question→branch→SQL→count chain is logged in
@@ -94,6 +96,11 @@ class Answer:
     #: температура, …): где искал и что нашлось вместо нормы. Строка,
     #: не цитата — в claims, verify и проверку цитат не попадает.
     param_norm_missing: str = ""
+    #: К-34: дословная строка шапки таблицы, под которой стоят числа нормы
+    #: («Давление масла в редукторе, кгс/см²:»). Строка-ссылка на место
+    #: нормы, не цитата: в claims и verify не попадает; нужна, чтобы ответ
+    #: начинался с нормы, а не с процедуры листа.
+    param_norm_hint: str = ""
     #: Ф1.29: состояние ответа по вопросу-значению — «full» (лидер
     #: имеет валидное окно нормы: был первым или поднят в топ),
     #: «mention» (валидного окна нет ни у кого из топ-10: лидер —
@@ -291,9 +298,14 @@ _PARAM_MM_RES = (re.compile(rf"(?:({_PARAM_NUM})\s*)?(мм)(?![а-яё])"),)
 _PARAM_TORQUE_RES = (
     re.compile(rf"(?:({_PARAM_NUM})\s*)?(Н\s*[·.]\s*м)"),
     re.compile(rf"(?:({_PARAM_NUM})\s*)?(Нм)(?![а-яё])"),
+    # К-37.1: OCR слипает единицу момента — «9...10 кгсем (90...100 Нем)»
+    # (живой л.176 Д-1697). Лишняя «е» между единицей и «м» — тот же класс
+    # единицы; сама величина показывается с листа дословно.
     re.compile(rf"(?:({_PARAM_NUM})\s*)?(кгс\s*[·.]\s*м)"),
     re.compile(rf"(?:({_PARAM_NUM})\s*)?(кгс\s+м)(?![а-яё])"),
     re.compile(rf"(?:({_PARAM_NUM})\s*)?(кгсм)(?![а-яё])"),
+    re.compile(rf"(?:({_PARAM_NUM})\s*)?(кгс\s+[еи]\s*м)(?![а-яё])"),
+    re.compile(rf"(?:({_PARAM_NUM})\s*)?([нН]\s*[еи]\s*м)(?![а-яё])"),
 )
 #: Расход в корпусе и в «л/мин», и в «л/ч»/«л/час» (л. 38 РЭ1: «Не
 #: более 0,3 л/ч»; л. 21 ВР-14: «Расход масла, л/час»).
@@ -387,6 +399,140 @@ def _param_page_text(store: Store, document: str, page: int) -> str:
         return ""
 
 
+#: К-34: на сколько листов ниже топ-3 ищется норма, если в топ-3 её нет.
+PARAM_NORM_DEEP_LIMIT = 20
+
+#: К-34: слова вопроса, которые не помогают отличить лист-норму: класс
+#: параметра назван вопросом, служебные слова есть почти на любом листе.
+_PARAM_WORDS = ("давление", "давления", "температура", "температуры",
+                "момент", "расход", "зазор", "обороты", "напряжение", "ток",
+                "какой", "какая", "какие", "каков", "каково", "сколько",
+                "нормы", "норма", "норму", "чему", "укажите")
+
+
+def _norm_question_words(question: str) -> list[str]:
+    """Слова вопроса (длина ≥5), которые должен знать лист-норма.
+
+    Параметр (давление/температура/…) и служебные слова выкидываются:
+    вопрос «какие нормы давления масла в главном редукторе» оставляет
+    «масла» и «главном» — их знает лист ВР-14 и не знает карточка дефекта
+    про высотомер.
+    """
+    words: list[str] = []
+    for word in re.findall(r"[а-яё]{5,}", question.lower()):
+        if word in _PARAM_WORDS or word in words:
+            continue
+        words.append(word)
+    return words
+
+
+def _param_norm_deeper_hits(store: Store, question: str, param_name: str,
+                            patterns: tuple[re.Pattern[str], ...],
+                            fragments: list) -> list[tuple[int, str, str]]:
+    """К-34: единица класса параметра глубже топ-3 — [(индекс, документ, лист)].
+
+    Берутся только листы, которые знают слово вопроса глубже класса
+    параметра (сравнение по началу: «редуктор» ↔ «редукторе»); иначе
+    карточка дефекта со словом «давление» считалась бы нормой. Глубина —
+    ``PARAM_NORM_DEEP_LIMIT`` листов ниже топ-3. Ничего не найдено — пустой
+    список, отказ остаётся.
+    """
+    words = _norm_question_words(question)
+    if not words:
+        return []
+    found: list[tuple[int, str, str]] = []
+    stems = {word[:5] for word in words}
+    start = 3  # топ-3 проверен выше
+    for index, fragment in enumerate(fragments[start:start
+                                              + PARAM_NORM_DEEP_LIMIT],
+                                     start=start):
+        text = _param_page_text(store, fragment.document, fragment.page)
+        if not text:
+            continue
+        lowered = text.lower()
+        if not any(stem in lowered for stem in stems):
+            continue
+        if any(pattern.search(text) for pattern in patterns):
+            found.append((index, str(fragment.document or ""),
+                          str(fragment.page)))
+            break
+    if found:
+        logger.info("param_norm: норма «%s» найдена на листе-глубже %s л. %s",
+                    param_name, found[0][1], found[0][2])
+    return found
+
+
+def _param_node_pages(store: Store, question: str, searched: list) -> list[int]:
+    """К-49: листы топ-3, которые знают предмет вопроса (без единицы класса).
+
+    Предмет — узел из замкнутого списка систем (``_PARAM_SYSTEM_STEMS``)
+    либо слово вопроса длиной ≥4 букв, не входящее в служебный список
+    ``_PARAM_WORDS``/``_COMPOSITION_WORDS`` (класс параметра и слова
+    «входит/состоит/является» предметом узла не считаются). Лист знает
+    предмет, если в его тексте есть основа хотя бы одного такого слова
+    (сравнение по началу: «расходный» ↔ «расходного», «бак» ↔ «бака»).
+    Живой случай: «Что входит в расходный бак?» — слово «расход» в нём
+    имя бака, а не просьба о норме расхода; листы 231/244/236 знают
+    «расходн» и «бак», слово «входит» на них отсутствует.
+    """
+    lowered = question.lower()
+    stems = [stem for stem, _nom, _acc in _PARAM_SYSTEM_STEMS
+             if stem in lowered]
+    # Служебные слова и класс параметра вопрос назвал сам; предмет — слово
+    # вопроса длиной ≥4 букв, которого нет в служебном списке.
+    words = [word for word in re.findall(r"[а-яё]{4,}", lowered)
+             if word not in _PARAM_WORDS and word not in _COMPOSITION_WORDS]
+    if not stems and not words:
+        return []
+    found: list[int] = []
+    for index, fragment in enumerate(searched):
+        text = _param_page_text(store, fragment.document, fragment.page)
+        if not text:
+            continue
+        page_lower = text.lower()
+        if stems:
+            if all(stem in page_lower for stem in stems):
+                found.append(index)
+            continue
+        if any(word[:5] in page_lower for word in words):
+            found.append(index)
+    return found
+
+
+#: К-49: вопрос о состав/назначении узла («что входит в …», «состоит из …»)
+#: — ответ даёт цитата листа, числа параметра в нём может не быть вовсе.
+_COMPOSITION_RE = re.compile(
+    r"(?<![а-яё])что\s+(?:входит|включает|составляет|находится)|"
+    r"(?<![а-яё])входит\s+в\s+(?<![а-яё])|"
+    r"(?<![а-яё])(?:включает|состоит\s+из)(?![а-яё])")
+#: К-49: вопрос прямо о норме параметра — правило состава не применяется,
+#: даже если в нём есть «входит» (ловушка «какие нормы давления … входит»).
+_PARAM_NORM_WORD_RE = re.compile(
+    r"(?<![а-яё])(?:норм\w*|допустим\w*|значени\w*|величин\w*|"
+    r"предел\w*|должн\w*|должен|должна|должно)(?![а-яё])")
+#: К-49: служебные слова вопроса о составе — предметом узла не считаются
+#: («что ВХОДИТ в бак»: слово «входит» на листе не встречается никогда).
+_COMPOSITION_WORDS = frozenset({
+    "входит", "входят", "входа", "входе", "включает", "включают",
+    "состоит", "составляют", "находится", "находятся", "является",
+    "относятся", "относится", "какие", "какой", "какая", "какое", "этого",
+    "вертолета", "вертолёта", "можно"})
+
+
+def _composition_question(question: str) -> bool:
+    """К-49: вопрос о состав/назначении узла, а не о норме параметра.
+
+    «Что входит в расходный бак?», «что входит в дублирующую
+    гидросистему?» — ответ на такой вопрос цитата листа даёт, числа
+    параметра в нём может не быть вовсе. Вопрос о норме («какие нормы
+    давления …», «сколько масла …») — не состав.
+    """
+    lowered = question.lower()
+    if _PARAM_NORM_WORD_RE.search(lowered):
+        return False
+    return bool(_COMPOSITION_RE.search(lowered))
+
+
 def param_norm_verdict(store: Store, question: str, fragments: list) -> str:
     """Ф2.10: «нормы не нашёл» для вопроса о параметре; иначе пустая строка.
 
@@ -444,6 +590,31 @@ def param_norm_verdict(store: Store, question: str, fragments: list) -> str:
                 hits.append((index, match.group(2)))
                 break
     if not hits:
+        # К-34: норма может стоять ниже топ-3 — выше неё в выдаче идут
+        # карточки дефектов, где слово «давление» есть, а числа нет (живой
+        # прогон 23.11.2026: «какие нормы давления масла в главном
+        # редукторе» — таблица «Давление масла в редукторе, кгс/см”» на
+        # л.20 ВР-14, шестым листом). Ищем единицу глубже, но только на
+        # листе, который знает слова вопроса помимо параметра («главном»):
+        # карточка дефекта нормой не становится. Глубина ограничена —
+        # проверка не превращается в поиск по всей базе.
+        # К-49 (Н-3): вопрос о состав/назначении, где слово параметра —
+        # имя узла («Что входит в расходный бак?» → «расход»). Гейт молчит,
+        # только если лист топ-3 знает предмет вопроса, а число с единицей
+        # класса не нашлось ни на одном листе топ-3. Вопрос о норме
+        # («какие нормы расхода», «каков максимальный расход») правилом не
+        # считается — отказ остаётся прежним.
+        if _composition_question(question):
+            node_pages = _param_node_pages(store, question, searched)
+            if node_pages:
+                logger.info("Н-3 (К-49): %s — вопрос о состав/назначении "
+                            "без нормы (лист л. %s), гейт молчит",
+                            param_name, searched[node_pages[0]].page)
+                return ""
+        deeper = _param_norm_deeper_hits(store, question, param_name,
+                                         patterns, fragments)
+        if deeper:
+            return ""
         status = (f"нормы не нашёл: искал на листах {pages_str}; "
                   f"нормы «{param_name}» (число с единицей) там нет")
         if docs:
@@ -453,12 +624,25 @@ def param_norm_verdict(store: Store, question: str, fragments: list) -> str:
     lowered = question.lower()
     wanted = [(stem, nom) for stem, nom, _acc in _PARAM_SYSTEM_STEMS
               if stem in lowered]
-    if not wanted:
-        return ""
+    # К-37.1: узел вне замкнутого списка («редуктор», «лапы») проверяется
+    # словами вопроса — как в поиске нормы по листу: основа берётся в начале
+    # слова и в падеже вопроса («редуктора» находят «редукторе»). Без этого
+    # живой вопрос «какой момент затяжки на лапах редуктора ВР-14» получал
+    # отказ на листе, где норма про этот же узел напечатана.
+    # К-37.1: узел вне замкнутого списка («редуктор») проверяется словами
+    # вопроса, если этот узел назван на листе с числом: «лапах» находят
+    # «лапы» там же. Живой вопрос «какой момент затяжки на лапах редуктора
+    # ВР-14» получал отказ на листе, где норма про этот же узел напечатана.
+    # Проверка не ослаблена: листа, знающего узел вопроса, нет — ниже прежний
+    # отказ.
+    object_stems = [word[:5] for word in _norm_question_words(question)]
     for index, _unit in hits:
         page_lower = texts[index].lower()
         if all(stem in page_lower for stem, _nom in wanted):
             return ""  # число относится к узлу из вопроса — обычный ответ
+        if object_stems and wanted and all(stem in page_lower
+                                           for stem in object_stems):
+            return ""
     hit_pages = ", ".join(
         f"{searched[index].document or '?'} л. {searched[index].page}"
         for index, _unit in hits)
@@ -480,6 +664,196 @@ def param_norm_verdict(store: Store, question: str, fragments: list) -> str:
 #: (строка-статус, не цитата; CLI и веб её уже печатают).
 MENTION_NOTE_TEMPLATE = ("Найден лист с упоминанием {what}, "
                          "но числовое значение на нём не указано")
+
+
+#: К-34 (шапка таблицы): строка подписи параметра заканчивается двоеточием
+#: («Давление масла в редукторе, кгс/см²:»), а числа нормы стоят в
+#: следующих строках — окно нормы Ф1.29 их не видит.
+_TABLE_HEADER_TAIL_RE = re.compile(r":\s*$")
+#: Единица измерения внутри шапки, перед двоеточием («…, кгс/см2:»).
+_TABLE_HEADER_UNIT_RE = re.compile(
+    r"кгс/см|кг/см|кгс\s*·\s*м|н\s*·\s*м|мпа|кпа|ата|кгс\b|мм\b|°c|%")
+#: Сколько строк после шапки просматривать на число нормы.
+TABLE_HEADER_LOOKAHEAD = 3
+#: Наибольшая длина шапки таблицы (длиннее — это абзац, не шапка).
+TABLE_HEADER_MAX = 140
+#: Порог срабатывания сигнализации / граница запуска в строке —
+#: не рабочая норма (живые случаи: e35 «при снижении в
+#: маслосистеме избыточного давления до величины 2,5 кгс/см²» —
+#: л.102 РЭ Д-1263 ч.3; p17 «запуск всу … при температуре масла
+#: в маслобаке выше минус 40°c» — л.32 SafirPG).
+_THRESHOLD_RE = re.compile(
+    r"сигнал|срабатыва|снижени|повышени|уменьшени|увеличени|минус")
+#: К-34: «параметры работы …», «проверка параметров …» — описание
+#: процедуры, а не рабочая норма. Живой случай: л.75 «Параметры работы
+#: редуктора на режиме малого газа: — давление масла не ниже 0,5
+#: кгс/см²» — это норма ПРОГРЕВА при запуске, а не давление на режимах.
+_PROC_NOTE_RE = re.compile(r"параметр\w*\s+(?:работ|проверк|контрол)")
+#: К-34: подпись «… работы … на режиме» (л.75 «Параметры работы
+#: редуктора на режиме малого газа») — описание режима, не таблица
+#: эксплуатационных ограничений.
+_WORK_NOTE_RE = re.compile(r"абот\w* \w+ на режиме")
+
+
+#: К-37: предел длины предложения при поиске строки «глагол + значение».
+#: Живой л.522: глагол «затяните» и значение «12...14 Н•м» разделены 46
+#: символами («их моментом затяжки (…)»). Длинное предложение режется на
+#: куски этого размера, чтобы глагол одной процедуры не засчитал число
+#: следующей.
+K37_SENTENCE_MAX = 400
+
+
+def _k37_sentences(text: str) -> list[str]:
+    """Предложения дословного текста листа (К-37), до 400 символов.
+
+    Строки склеиваются через пробел и режутся по точке/точке с запятой с
+    учётом сокращений («2.2», «кгс/см2») — границей считается знак с
+    пробелом после него. Сверхдлинное предложение режется по ``;``
+    и по :data:`K37_SENTENCE_MAX` — чтобы абзац инструкции не становился
+    одним предложением, где глагол и число далеко друг от друга.
+    """
+    flat = " ".join(text.split())
+    parts = re.split(r"(?<=[.;!?])\s+", flat)
+    sentences: list[str] = []
+    for part in parts:
+        for chunk in re.split(r"\s*;\s*", part):
+            chunk = chunk.strip()
+            while len(chunk) > K37_SENTENCE_MAX:
+                sentences.append(chunk[:K37_SENTENCE_MAX])
+                chunk = chunk[K37_SENTENCE_MAX:]
+            if chunk:
+                sentences.append(chunk)
+    return sentences
+
+
+def _norm_sentences(text: str) -> list[str]:
+    """Предложения: сквозной текст, точка/точка с запятой — граница.
+
+    Строки таблиц режут норму на куски («Давление масла в редукторе,
+    кгс/см”:» / «не менее 0,5»), поэтому продолжение шапки проверяется
+    предложениями, а не строкой целиком (К-34).
+    """
+    flat = " ".join(text.lower().split())
+    return [part.strip() for part in re.split(r"(?<=[.;])\s+", flat)
+            if part.strip()]
+
+
+def text_lines(text: str) -> list[str]:
+    """Строки листа, сохранённые после чистки текста.
+
+    Ф1.11 схлопывает все пробельные последовательности, включая переводы
+    строк: у очищенного текста строк нет. Для правил, которые ищут шапку
+    таблицы и её продолжение, переводы строк восстанавливаются по
+    дословному тексту листа (К-34).
+    """
+    cleaned = clean_search_text(text)
+    raw_lines = text.splitlines()
+    if len(cleaned.splitlines()) >= len(raw_lines):
+        return cleaned.splitlines()
+    parts = cleaned.split(" ")
+    lines: list[str] = []
+    position = 0
+    for raw in raw_lines:
+        count = len(raw.split())
+        if count <= 0:
+            continue
+        lines.append(" ".join(parts[position:position + count]))
+        position += count
+    if position < len(parts):
+        lines.append(" ".join(parts[position:]))
+    return lines or cleaned.splitlines()
+
+
+def _is_table_header_line(line: str) -> bool:
+    """Шапка таблицы: подпись параметра с единицей, строка кончается «:».
+
+    Живой случай (К-34): «Давление масла в редукторе, кгс/см²:», ниже —
+    строки режимов с числами. Шапкой считается только короткая (≤
+    :data:`TABLE_HEADER_MAX`) строка без процедурных маркеров: иначе
+    абзац инструкции с «давление … не ниже … кгс/см²:» стал бы нормой.
+    """
+    return (len(line) <= TABLE_HEADER_MAX
+            and bool(_TABLE_HEADER_TAIL_RE.search(line))
+            and bool(_TABLE_HEADER_UNIT_RE.search(line))
+            and not _PROC_WINDOW_RE.search(line))
+
+
+def _header_index_for(text: str, parameter_stem: str,
+                      object_stems: list[str]) -> int:
+    """Номер строки шапки таблицы с нормой или −1 (К-34).
+
+    Живой случай: л.20 Редуктора ВР-14 РЭ —
+    «Давление масла в редукторе, кгс/см”:», ниже «— Ha режиме малого
+    газа», «3,5+0,5», «не менее 0,5». Окно нормы (:func:`_valid_windows`)
+    числа не видит: единица стоит в шапке, а число строкой ниже.
+    Условия те же, что у табличной нормы: название параметра с границей
+    слова, главный объектный стем вопроса в шапке, нет процедурных и
+    пороговых маркеров в шапке и её продолжении, число — в пределах
+    :data:`TABLE_HEADER_LOOKAHEAD` строк.
+    """
+    if not parameter_stem or not object_stems:
+        return -1
+    param_word_re = re.compile(r"(?:^|[^а-яё])" + re.escape(parameter_stem))
+    lines = [line.strip().lower() for line in text_lines(text)]
+    for index, line in enumerate(lines):
+        if not line or not param_word_re.search(line):
+            continue
+        if not _is_table_header_line(line):
+            continue
+        if object_stems[0] not in line:
+            continue
+        tail = " ".join(part for part in lines[index + 1:
+                                             index + 1 + TABLE_HEADER_LOOKAHEAD]
+                        if part)
+        if _THRESHOLD_RE.search(line) or _THRESHOLD_RE.search(tail):
+            continue
+        #: Шапка и её продолжение одной фразой: маркер процедуры, стоящий
+        #: в шапке или в первых строках под ней, отбрасывает кандидата —
+        #: как и в окне нормы Ф1.29.
+        joined = line + " " + tail
+        if _PROC_WINDOW_RE.search(joined):
+            continue
+        if any(re.search(r"\d", part) for part in _norm_sentences(joined)):
+            return index
+    return -1
+
+
+def _header_hint_for(text: str, parameter_stem: str,
+                     object_stems: list[str]) -> str:
+    """К-34: дословная строка шапки таблицы нормы по тексту листа."""
+    index = _header_index_for(text, parameter_stem, object_stems)
+    if index < 0:
+        return ""
+    raw_lines = text.splitlines()
+    if index < len(raw_lines):
+        return raw_lines[index].strip()
+    return text_lines(text)[index].strip()
+
+
+def _norm_line_hint_for(store: Store, fragment: Fragment, parameter: str,
+                        object_stems: list[str]) -> str:
+    """К-34/К-37.1: дословная строка нормы на листе лидера.
+
+    К-37.1: сначала — строка нормы («глагол нормирования + значение»,
+    :func:`pdfgraph.k37_norms.norm_line_of`), причём выбирается та, где назван
+    объект вопроса. Живой л.424 кн. 4: окно выдаёт «Момент затяжки болтов
+    (90±8) кгс•м», а норма про лапы — «Гайки затягиваются моментом 9...10
+    кгс•м (90...100 Н•м)». Строки нормы на листе нет — прежнее правило
+    шапки таблицы (К-34). Возвращается кусок ЛИСТА дословно; пустая строка —
+    ни нормы, ни шапки.
+    """
+    from pdfgraph.k37_norms import norm_line_of
+
+    try:
+        text = store.page_text(fragment.document, fragment.page)
+    except (sqlite3.Error, TypeError, ValueError, AttributeError):
+        return ""
+    if not text:
+        return ""
+    line = norm_line_of(text, parameter, object_stems)
+    if line:
+        return line
+    return _header_hint_for(text, parameter, object_stems)
 
 
 def _mention_note(question: str, parameter: str) -> str:
@@ -897,6 +1271,7 @@ def _value_leader_state(store: Store, question: str,
                                 WINDOW_OBJECT_EXT)
     from pdfgraph.norms import is_value_question
     from pdfgraph.textclean import clean_search_text
+    from pdfgraph.k37_norms import norm_line as k37_norm_line
 
     # Ф1.32-связка: если подстановка алиаса сработала, объектные основы
     # берутся из РАСШИРЕННОГО вопроса — расшифровка («электродвигатель
@@ -925,6 +1300,9 @@ def _value_leader_state(store: Store, question: str,
         for word in objects
     ]
     anchor = parameter_stem
+    #: К-34: те же объектные стемы для правила шапки таблицы.
+    anchor_parameter = parameter_stem
+    question_object_stems = object_stems
     #: Латинские двойники в символьных классах единиц: OCR часто даёт
     #: «+160 °c» с латинской c (0x63), а словарь единиц norms.py знает
     #: только кириллическую «с» — живые случаи p17 (л.38 ТВ3-117) и
@@ -969,14 +1347,6 @@ def _value_leader_state(store: Store, question: str,
     # Название параметра с границей слова: «противодавления» не
     # считается «давлением» (живой случай e35 — лист 589).
     param_word_re = re.compile(r"(?:^|[^а-яё])" + re.escape(anchor))
-
-    #: Порог срабатывания сигнализации / граница запуска в строке —
-    #: не рабочая норма (живые случаи: e35 «при снижении в
-    #: маслосистеме избыточного давления до величины 2,5 кгс/см²» —
-    #: л.102 РЭ Д-1263 ч.3; p17 «запуск всу … при температуре масла
-    #: в маслобаке выше минус 40°c» — л.32 SafirPG).
-    _THRESHOLD_RE = re.compile(
-        r"сигнал|срабатыва|снижени|повышени|уменьшени|увеличени|минус")
 
     def _tabular_norm(text: str) -> bool:
         """Число с единицей в строке параметра или следующей строке.
@@ -1033,18 +1403,51 @@ def _value_leader_state(store: Store, question: str,
         if substitute_stems and not any(stem in text_norm
                                         for stem in substitute_stems):
             return False
+        #: К-34: подпись «… работы … на режиме» на листе — описание
+        #: процедуры/режима (л.75 «Параметры работы редуктора на режиме
+        #: малого газа: — давление масла не ниже 0,5 кгс/см²»), а не
+        #: таблица эксплуатационных ограничений. Смотрим по листу, а не
+        #: по окну: подпись стоит выше вхождения параметра и в окно −40
+        #: символов не попадает.
+        if _WORK_NOTE_RE.search(text_norm):
+            return False
         for match in re.finditer(re.escape(anchor), text_norm):
             start = max(0, match.start() - WINDOW_BACK)
             end = match.end() + WINDOW_FORWARD
             window_ext = text_norm[start:end + WINDOW_OBJECT_EXT]
             if not primary_stem or primary_stem not in window_ext:
                 continue
-            if unit_re.search(text_norm[start:end]):
+            window = text_norm[start:end]
+            #: К-34: окно с процедурным маркером или подписью «параметры
+            #: работы …» лидером-значением не считается — иначе лист с
+            #: настоящей табличной нормой не поднимается на первое место.
+            if (_PROC_WINDOW_RE.search(window)
+                    or _PROC_NOTE_RE.search(window)
+                    or _WORK_NOTE_RE.search(window)):
+                continue
+            if unit_re.search(window):
                 return True
         return False
 
+    def _leader_note(fragment: Fragment) -> bool:
+        """К-34: на лидере подпись процедуры/режима («Параметры работы …»)."""
+        try:
+            text = store.page_text(fragment.document, fragment.page)
+        except (sqlite3.Error, TypeError, ValueError, AttributeError):
+            return False
+        if not text:
+            return False
+        text_norm = normalize_for_search(clean_search_text(text))
+        return bool(_WORK_NOTE_RE.search(text_norm))
+
     def _windows(fragment: Fragment) -> tuple[bool, bool]:
-        """(полное окно нормы, табличная норма) на листе фрагмента."""
+        """(полное окно нормы, табличная норма) на листе фрагмента.
+
+        К-37: третья форма нормы — строка «глагол нормирования + значение»
+        (л.522 «затяните их моментом затяжки (12...14 Н•м)»); она
+        возвращается как «полное окно», потому что проверка не слабее:
+        слово параметра, глагол и значение стоят в одном предложении.
+        """
         try:
             text = store.page_text(fragment.document, fragment.page)
         except (sqlite3.Error, TypeError, ValueError, AttributeError):
@@ -1052,14 +1455,58 @@ def _value_leader_state(store: Store, question: str,
         if not text:
             return False, False
         text_norm = normalize_for_search(clean_search_text(text))
+        if _line_norm(text):
+            return True, True
         if substitute_stems and not any(stem in text_norm
                                         for stem in substitute_stems):
+            return False, False
+        #: К-34: подпись «… работы … на режиме» на листе — описание
+        #: процедуры/режима (л.75 «Параметры работы редуктора на режиме
+        #: малого газа: — давление масла не ниже 0,5 кгс/см²»), а не
+        #: таблица эксплуатационных ограничений. Смотрим по листу, а не
+        #: по окну: подпись стоит выше вхождения параметра и в окно −40
+        #: символов не попадает.
+        if _WORK_NOTE_RE.search(text_norm):
             return False, False
         if _valid_windows(text_norm, anchor,
                           [primary_stem] if primary_stem else object_stems,
                           parameter_stem) > 0:
             return True, True
-        return False, _tabular_norm(text)
+        return _header_norm(text), _tabular_norm(text)
+
+    def _header_norm(text: str) -> bool:
+        """К-34: на листе есть шапка таблицы с числами ниже — норма."""
+        return _header_index_for(text, anchor, object_stems) >= 0
+
+    def _line_norm(text: str) -> bool:
+        """К-37: на листе есть строка «глагол нормирования + значение».
+
+        Случай л.522: «затяните их моментом затяжки (12...14 Н•м)» — число с
+        единицей в тексте одной строкой, но ни окно нормы (нет «±»/«не
+        менее»), ни табличная норма (нет слова параметра в строке) его не
+        видят. Предложения берутся по дословному тексту листа: строка
+        таблицы может быть разорвана переносом, а значение может стоять
+        далеко от глагола. Значение и глагол должны попасть в одно
+        предложение — иначе глагол одной процедуры засчитал бы число
+        следующей.
+        """
+        return any(k37_norm_line(sentence, anchor_parameter)
+                   for sentence in _k37_sentences(text))
+
+    def _header_hint_for(text: str) -> str:
+        """К-34: дословная строка шапки таблицы нормы по тексту листа.
+
+        Строка-ссылка на место нормы: она нужна там, где значение на
+        листе записано подписью («Давление масла в редукторе, кгс/см²:»),
+        а видимая цитата начинается с процедуры. Пустая строка — шапки нет.
+        """
+        index = _header_index_for(text, anchor, object_stems)
+        if index < 0:
+            return ""
+        raw_lines = text.splitlines()
+        if index < len(raw_lines):
+            return raw_lines[index].strip()
+        return text_lines(text)[index].strip()
 
     def _first_with(index: int, position: int) -> int | None:
         """Позиция первого фрагмента с ``windows[position]`` истинным."""
@@ -1071,11 +1518,14 @@ def _value_leader_state(store: Store, question: str,
 
     # Лидер: полное окно, табличная норма или значение у параметра →
     # "full" без перестановки (лидер со значением не трогается).
+    # К-34: у лидера число из процедуры («Параметры работы … на режиме
+    # малого газа» — л.75) лидером со значением не считается: тогда
+    # норма ищется ниже в топ-10 и поднимается на первое место.
     leader_full, leader_tabular = _windows(fragments[0])
-    if leader_full or leader_tabular or _has_value(fragments[0]):
+    leader_value = _has_value(fragments[0]) and not _leader_note(fragments[0])
+    if leader_full or leader_tabular or leader_value:
         return fragments, "full", ""
-    # Перестановка: сначала полный лист нормы, затем табличная норма;
-    # по value-уровню перебора нет (см. докстринг _has_value).
+    # Перестановка: сначала полный лист нормы, затем табличная норма.
     candidate = _first_with(1, 0)
     if candidate is None:
         candidate = _first_with(1, 1)
@@ -1162,6 +1612,130 @@ def prefer_aggregate_order(store: Store, question: str,
     """
     own, foreign = _split_by_aggregate(store, question, fragments)
     return own + foreign
+
+
+#: Сколько верхних фрагментов просматривает правило формулы назначения (К-41).
+PURPOSE_ORDER_SCAN = 5
+#: Выключатель правила К-41 (замер «до/после»): ``0`` — порядок прежний.
+PURPOSE_ORDER_ENV = "PDFGRAPH_PURPOSE_ORDER"
+
+
+def purpose_order_enabled() -> bool:
+    """Правило К-41 включено? ``PDFGRAPH_PURPOSE_ORDER=0`` — выключено.
+
+    По умолчанию включено. Переменная читается при каждом вызове, как
+    у остальных выключателей поиска: правка видна без перезапуска и не
+    требует правки кода для замера «до».
+    """
+    return os.environ.get(PURPOSE_ORDER_ENV, "1").strip() != "0"
+
+
+#: Служебные слова вопроса для поиска объекта («для чего нужен …»).
+_PURPOSE_QUESTION_STOP = frozenset((
+    "для", "чего", "зачем", "что", "делает", "делают", "такое", "как",
+    "устроен", "устроена", "устроено", "нужен", "нужна", "нужны", "нужно",
+    "назначение", "это", "чем", "отличается", "каким", "образом", "был",
+    "была", "было", "быть", "есть", "сер", "предназначен", "предназначена",
+    "служит", "служат", "используется", "применяется", "является",
+    "работает", "служба", "работа", "применение",
+))
+
+
+def _purpose_object_terms(question: str) -> list[str]:
+    """Основы объекта вопроса для К-41 (без обозначений).
+
+    Обозначения проверяются отдельно признанием гейтов (З↔3, латиница),
+    поэтому сюда не входят; слова сводятся к первой половине (не меньше
+    4 знаков) — так «соединительный хомут» и «хомут» находятся одинаково.
+    """
+    from pdfgraph.norms import _stem
+
+    terms: list[str] = []
+    for token in normalize_for_search(question).split():
+        if token in _PURPOSE_QUESTION_STOP or len(token) < 4:
+            continue
+        if token.isdigit() or "-" in token:
+            continue
+        stem = _stem(token)
+        if stem not in terms:
+            terms.append(stem[:max(4, len(stem) // 2)])
+    return terms
+
+
+def _purpose_promoted(store: Store, question: str,
+                      fragments: list[Fragment],
+                      texts: list[str], terms: list[str],
+                      designators: list[str]) -> list[int]:
+    """Индексы листов назначения (первой группой) среди ``texts``.
+
+    Первый проход (строгое условие владельца) — на листе стоит обозначение
+    вопроса и формула назначения. Второй (мягкая сторона) — формула рядом
+    с объектом на листе; он нужен, когда обозначения на листах выдачи нет
+    вовсе (вопрос без обозначения — «соединительный хомут»): иначе правило
+    молчит, и каталог-лист без описания остаётся лидером.
+    """
+    from pdfgraph.gates import _designator_in_text
+    from pdfgraph.humanize import explain_display_items
+
+    def _formula(fragment: Fragment) -> bool:
+        try:
+            items, purpose_found = explain_display_items(
+                store, question, fragment.document, fragment.page)
+        except (sqlite3.Error, TypeError, ValueError) as error:
+            # Текст листа недоступен — правило молчит, порядок прежний.
+            logger.warning("purpose order skipped (%s p.%s): %s",
+                           getattr(fragment, "document", ""),
+                           getattr(fragment, "page", ""), error)
+            return False
+        return bool(purpose_found and items)
+
+    by_designator = [
+        index for index, text in enumerate(texts)
+        if any(_designator_in_text(text, designator)
+               for designator in designators[:1])
+        and _formula(fragments[index])]
+    if by_designator:
+        return by_designator
+    return [index for index, text in enumerate(texts)
+            if any(term in normalize_for_search(text) for term in terms)
+            and _formula(fragments[index])]
+
+
+def prefer_purpose_order(store: Store, question: str,
+                         fragments: list[Fragment]) -> list[Fragment]:
+    """К-41: лист с формулой назначения — выше листов без неё.
+
+    Решение владельца 25.11.2026: правило решает по ТЕКСТУ листа, а не по
+    ``page_kind``. На вопросе с интентом «назначение» лист, где рядом с
+    объектом вопроса стоит формула назначения («предназначен для»,
+    «служит для», «используется для»; тиры глаголов Г2в), поднимается
+    над листами без такой формулы — в том числе над ``table``. Формула
+    и объект проверяются готовым отбором показа Г2
+    (:func:`pdfgraph.humanize.explain_display_items`): объект вопроса в
+    якоре или рядом с ним, перечисление состава исключено (Г2в п.4).
+
+    Ничего не выбрасывается: состав выдачи, ``snippet`` и ``score``
+    прежние, поэтому цитаты и :func:`pdfgraph.verify.verify_citations`
+    не затрагиваются. Формулы нет ни у одного листа топ-5 — порядок
+    прежний (байт-в-байт); формула уже у лидера — тоже прежний.
+    """
+    if not fragments or question_intent(question) != "назначение":
+        return list(fragments)
+    from pdfgraph.gates import question_designators
+
+    top = fragments[:PURPOSE_ORDER_SCAN]
+    texts = [store.page_text(str(fragment.document), int(fragment.page)) or ""
+             for fragment in top]
+    found = _purpose_promoted(store, question, top, texts,
+                              _purpose_object_terms(question),
+                              question_designators(question))
+    if not found or found == list(range(len(found))):
+        # Формулы нет ни у кого или она уже у лидера — порядок прежний.
+        return list(fragments)
+    promoted = {id(top[index]) for index in found}
+    first = [fragment for fragment in fragments if id(fragment) in promoted]
+    rest = [fragment for fragment in fragments if id(fragment) not in promoted]
+    return first + rest
 
 
 def without_foreign_aggregate(store: Store, question: str,
@@ -1469,6 +2043,11 @@ def _build_answer_core(
     # К-21: агрегат берётся из составного запроса — иначе слово «двигатель»
     # в исходном вопросе читается как ТВ3-117 и выбор ВСУ не действует.
     fragments = prefer_aggregate_order(store, search_question, fragments)
+    # К-41 (решение владельца 25.11.2026): на вопросе «назначение» лист с
+    # формулой назначения рядом с объектом вопроса — выше листов без неё
+    # (в том числе выше таблиц каталога). Состав выдачи и score прежние.
+    if purpose_order_enabled():
+        fragments = prefer_purpose_order(store, search_question, fragments)
     mode = "rag-fusion" if use_rag_fusion else "обычный поиск"
     synthesis_enabled = bool(
         use_synthesis and llm_settings is not None
@@ -1699,6 +2278,62 @@ def _build_answer_core(
     return answer
 
 
+def _question_norms(question: str) -> tuple[str, str, list[str]]:
+    """(параметр, его стем, объектные стемы) вопроса-значения.
+
+    Общие входные данные правил Ф1.29 и К-34: маркер значения, параметр
+    из словаря норм и значимые слова вопроса (кроме параметра и служебных).
+    Пустые значения — вопрос не о значении (или параметра нет в словаре).
+    """
+    from pdfgraph.norms import _PARAMETERS, _stem, is_value_question
+    from pdfgraph.terms import effective_terms_enabled, expand_question
+
+    expanded = ""
+    if effective_terms_enabled():
+        expanded = expand_question(question) or ""
+    ok, parameter, objects = is_value_question(expanded or question)
+    if not ok:
+        return "", "", []
+    parameter_stem = _PARAMETERS.get(parameter, "")
+    object_stems = [
+        (_stem(normalize_for_search(word))
+         if not word.isdigit() and "-" not in word else word)
+        for word in objects
+    ]
+    return parameter, parameter_stem, object_stems
+
+
+def norm_header_hint(store: Store, question: str,
+                     fragments: list[Fragment]) -> str:
+    """К-34/К-37.1: дословная строка нормы на лидере ответа.
+
+    Публичная обёртка над тем же расчётом, что ведёт лидера в
+    :func:`_value_leader_state`: вопрос-значение с параметром из словаря
+    норм и объектные стемы вопроса. Строка нормы берётся двумя правилами —
+    «глагол нормирования + значение в предложении» (К-37.1,
+    :func:`_norm_line_hint_for`) и шапка таблицы с числами в пределах
+    :data:`TABLE_HEADER_LOOKAHEAD` строк (К-34). Возвращается только строка
+    (кусок листа дословно); пустая строка — ни нормы, ни шапки, вопроса о
+    значении нет или лидера нет. В claims и проверку цитат не ходит.
+    """
+    if not fragments:
+        return ""
+    parameter, parameter_stem, object_stems = _question_norms(question)
+    if not parameter_stem or not object_stems:
+        return ""
+    leader = fragments[0]
+    #: Тот же вход, что у перестановки лидера: строки листа ищут оба правила —
+    #: строка нормы по предложениям, шапка по строкам (:func:`text_lines`).
+    line = _norm_line_hint_for(store, leader, parameter, object_stems)
+    if line:
+        return line
+    try:
+        text = store.page_text(leader.document, leader.page)
+    except (sqlite3.Error, TypeError, ValueError, AttributeError):
+        return ""
+    return _header_hint_for(text, parameter_stem, object_stems)
+
+
 def build_answer(
     store: Store,
     question: str,
@@ -1789,4 +2424,17 @@ def build_answer(
         if leader is not None and answer.claims[0].answer_text is None:
             paragraph, _fallback = lead_paragraph(store, question, leader)
             answer.claims[0].answer_text = paragraph or None
+    # К-34: норма записана подписью таблицы, а цитата начинается с
+    # процедуры листа («После запуска прогрейте редуктор…»). Строка шапки
+    # («Давление масла в редукторе, кгс/см²:») ставится первой строкой
+    # ответа — дословная, из того же листа; Claims.text (цитата для
+    # проверки), порядок листов и отказ не меняются.
+    if not answer.refusal and answer.claims:
+        hint = norm_header_hint(store, question, answer.fragments)
+        if hint:
+            answer.param_norm_hint = hint
+            first = answer.claims[0]
+            current = first.answer_text or ""
+            if hint.lower() not in current.lower():
+                first.answer_text = (hint + "\n" + current).strip()
     return answer

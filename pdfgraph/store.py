@@ -418,6 +418,17 @@ class Store:
         ).fetchone()
         return row[0] if row is not None else ""
 
+    def page_codes(self, document: str, page: int) -> tuple[str, str]:
+        """(system_code, subsystem_code) листа; пустые строки, если нет."""
+        row = self._connection.execute(
+            "SELECT system_code, subsystem_code FROM pages "
+            "WHERE document = ? AND page = ?",
+            (document, page),
+        ).fetchone()
+        if row is None:
+            return "", ""
+        return row[0] or "", row[1] or ""
+
     def mark_defect(self, document: str, page: int) -> None:
         """Record that a sheet landed in the re-scan report (idempotent).
 
@@ -701,6 +712,11 @@ class Store:
         return self._connection.execute(
             "SELECT 1 FROM pages WHERE document = ? LIMIT 1", (name,)
         ).fetchone() is not None
+
+    def has_document(self, name: str) -> bool:
+        """Есть ли документ ``name`` в pages (К-59: проверка имени из
+        отзыва инженера)."""
+        return self._document_in_pages(name)
 
     def _alias_status(self, name: str) -> str | None:
         """Текущий статус строки document_aliases для ``name`` или None."""
