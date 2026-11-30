@@ -3,10 +3,15 @@
 Форма «Это не то» (Ф2.11) пишет промахи в ``feedback.jsonl` рядом с
 базой, включая необязательный ``correct_sheet`` формата
 «<document> л. N». До К-59 журнал только копился «для разбора». Теперь
-при повторном вопросе (точное совпадение после ``normalize_for_search``:
-регистр и ё неважны) запомненный лист становится лидером ответа с
+при повторном вопросе запомненный лист становится лидером ответа с
 дословной цитатой с этого листа — проверка цитат работает без
 изменений, а первый пункт помечается «Уточнено по отзыву инженера».
+
+Совпадение вопроса (К-60): сначала точное (после
+``normalize_for_search``: регистр и ё неважны), затем нечёткое по
+набору содержательных слов — перестановка слов, словоформы
+(«подключился») и опечатка в одну букву («наемный») ловятся; живой
+тест 29.11 показал, что точное совпадение такие вопросы пропускает.
 
 Память не пишет в базу: ``graph.db`` не меняется, журнал — только
 читается. Отказ превращается в ответ, уточнение (Ф1.4) и выбор книги
@@ -104,6 +109,126 @@ def load_corrections(db_path: str) -> dict[str, Correction]:
     return corrections
 
 
+# --- нечёткое совпадение вопроса (К-60) ---------------------------------------
+
+#: Служебные слова вопроса — не несут темы и в покрытие не идут.
+#: «не» в список не входит: оно меняет смысл («подключается» /
+#: «не подключается») и сверяется отдельно (правило полярности).
+_STOPWORDS = frozenset({
+    "а", "бы", "быть", "был", "была", "будет", "в", "во", "где", "для",
+    "до", "есть", "если", "же", "и", "из", "или", "их", "к", "как",
+    "какая", "какие", "каков", "какое", "какой", "когда", "куда", "ли",
+    "можно", "на", "надо", "нужен", "нужна", "нужно", "нужны", "о",
+    "об", "от", "по", "почему", "при", "с", "сколько", "со", "такой",
+    "у", "чего", "что", "чтобы", "это", "зачем", "делать", "сделать",
+})
+
+#: Порог покрытия: доля совпавших содержательных слов от большего
+#: вопроса. 0.75 пропускает перестановку с одной заменой и отсекает
+#: чужие вопросы (живой тест 29.11: 5/5 и 4/5 — тема, 1/5 — чужой).
+_COVERAGE = 0.75
+
+#: Минимум совпавших содержательных слов — защита от случайного
+#: совпадения на коротких вопросах.
+_MIN_MATCHED = 3
+
+#: Короткий токен-префикс: «бак» ловит «баки» (минимум 3 буквы).
+_MIN_PREFIX = 3
+
+#: Общий префикс для словоформ с разными суффиксами: «подключается» и
+#: «подключился» совпадают по основе «подключ» (7 знаков).
+_MIN_STEM = 6
+
+#: Опечатка (Левенштейн ≤ 1) проверяется только для слов от 5 букв:
+#: короткие («бак»/«баг») должны совпадать точно или префиксом.
+_MIN_TYPO_LEN = 5
+
+_TOKEN_RE = re.compile(r"[0-9a-zа-я]+")
+
+
+def _content_tokens(normalized: str) -> list[str]:
+    """Содержательные слова нормализованного вопроса (без служебных)."""
+    return [token for token in _TOKEN_RE.findall(normalized)
+            if token not in _STOPWORDS]
+
+
+def _levenshtein_at_most_one(a: str, b: str) -> bool:
+    """True, если слова различаются не более чем на одну букву."""
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) > len(b):
+        a, b = b, a
+    i = j = edits = 0
+    while i < len(a) and j < len(b):
+        if a[i] == b[j]:
+            i += 1
+            j += 1
+            continue
+        edits += 1
+        if edits > 1:
+            return False
+        if len(a) == len(b):
+            i += 1
+        j += 1
+    return True
+
+
+def _tokens_match(a: str, b: str) -> bool:
+    """Совпадение слов: точное, префикс, общая основа или опечатка."""
+    if a == b:
+        return True
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    if len(short) >= _MIN_PREFIX and long_.startswith(short):
+        return True
+    common = 0
+    for ca, cb in zip(a, b):
+        if ca != cb:
+            break
+        common += 1
+    if common >= _MIN_STEM:
+        return True
+    return min(len(a), len(b)) >= _MIN_TYPO_LEN and \
+        _levenshtein_at_most_one(a, b)
+
+
+def _match_score(stored: list[str], query: list[str]) -> tuple[int, int]:
+    """(совпавшие слова, слов в большем вопросе); «не» должно быть в обоих."""
+    if ("не" in stored) != ("не" in query):
+        return 0, 0
+    matched = sum(1 for token in stored
+                  if any(_tokens_match(token, other) for other in query))
+    return matched, max(len(stored), len(query))
+
+
+def find_correction(corrections: dict[str, Correction],
+                    question: str) -> Correction | None:
+    """Запись памяти для вопроса: точное совпадение, затем нечёткое.
+
+    Нечёткое: покрытие содержательных слов ≥ ``_COVERAGE`` и не меньше
+    ``_MIN_MATCHED`` совпадений. Из нескольких записей берётся лучшая,
+    при равенстве — последняя в журнале (как точное совпадение в К-59).
+    """
+    normalized = normalize_for_search(question)
+    exact = corrections.get(normalized)
+    if exact is not None:
+        return exact
+    query_tokens = _content_tokens(normalized)
+    if len(query_tokens) < _MIN_MATCHED:
+        return None
+    best: Correction | None = None
+    best_score = (0, 0)
+    for correction in corrections.values():
+        stored_tokens = _content_tokens(
+            normalize_for_search(correction.question))
+        if len(stored_tokens) < _MIN_MATCHED:
+            continue
+        score = _match_score(stored_tokens, query_tokens)
+        if score[0] >= _MIN_MATCHED and score[0] >= _COVERAGE * score[1] \
+                and score >= best_score:
+            best, best_score = correction, score
+    return best
+
+
 def _resolve_document(store: Store, document: str) -> str:
     """Живые записи обрывают имя файла без «.pdf» (05.11.2026) —
     пробуем точное имя, затем с суффиксом."""
@@ -193,8 +318,7 @@ def apply_correction(store: Store, question: str, answer: Answer,
 def apply_memory(store: Store, db_path: str, question: str,
                  answer: Answer) -> Answer:
     """Применить память исправлений к готовому ответу (CLI и веб)."""
-    correction = load_corrections(db_path).get(
-        normalize_for_search(question))
+    correction = find_correction(load_corrections(db_path), question)
     if correction is None:
         return answer
     return apply_correction(store, question, answer, correction)
