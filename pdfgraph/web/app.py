@@ -335,6 +335,24 @@ def create_app(store_path: str, pdf_dir: str | None = None,
             # нет или лист-фантом — ответ не меняется.
             if not session_lost:
                 answer = apply_memory(store, store_path, query, answer)
+            # К-61: формулировка модели (ml.km00.ru) — только для исхода
+            # «ответ», первым блоком показа. Модель не ищет и не судит;
+            # нет ключа или любой сбой → обычный экстрактивный показ.
+            formulation = ""
+            formulation_model = ""
+            if not session_lost and not answer.refusal \
+                    and not answer.clarification \
+                    and not getattr(answer, "engine_choice", None) \
+                    and answer.fragments:
+                from pdfgraph.rag_fusion import (formulate_answer,
+                                                 web_model_settings)
+                model_settings = web_model_settings()
+                if model_settings is not None:
+                    formulation = formulate_answer(
+                        store, query, answer.fragments,
+                        settings=model_settings) or ""
+                    if formulation:
+                        formulation_model = model_settings.model
             checks_ok = all(check.ok for check in
                             verify_citations(answer, store))
             citations = _citation_rows(answer, store)
@@ -363,7 +381,11 @@ def create_app(store_path: str, pdf_dir: str | None = None,
                 "reason": answer.reason,
                 "session_id": session_id,
                 "verified": checks_ok and not answer.refusal,
-                "claims": [
+                "claims": (
+                    [{"text": f"Сформулировано моделью ({formulation_model})"
+                              " — проверьте по цитатам ниже.\n"
+                              f"{formulation}"}] if formulation else []
+                ) + [
                     {"text": claim.answer_text or claim.text}
                     for claim in answer.claims],
                 "citations": citations,
