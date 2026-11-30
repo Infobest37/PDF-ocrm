@@ -96,9 +96,22 @@ _UNITS: dict[str, str] = {
 #: Общие единицы — для вопросов без параметра из словаря.
 _COMMON_UNITS = r"\bмм\b|\bсм\b|\bм\b|\bкг\b|\bг\b|\bл\b|\bч\b|\bс\b|\bмин\b"
 
-#: Маркеры значения (проверка по префиксу стема токена вопроса).
-_VALUE_MARKER_STEMS = ("как", "каков", "скольк", "минимал", "максимал",
-                       "предел")
+#: Маркеры значения семейства «как» — только целые токены (К-65):
+#: прежний префикс «как» ловил «каких» («в каких случаях…») и
+#: одиночное «как» («как снять ПЗУ») — оба не вопросы-значения.
+_VALUE_MARKER_TOKENS = ("какой", "какое", "какие", "какая", "каким",
+                        "каков", "какова", "каково", "каковы")
+#: Маркеры значения по префиксу стема токена вопроса (стем «предел»
+#: держит «в каких пределах»).
+_VALUE_MARKER_STEMS = ("скольк", "минимал", "максимал", "предел")
+
+#: К-65: обозначение в исходном вопросе — 2+ заглавных букв/цифр с
+#: дефисами («ПЗУ», «МВ-1200»); после нормализации регистр теряется,
+#: поэтому множество собирается из исходной строки.
+_DESIGNATOR_RE = re.compile(
+    r"[А-ЯЁA-Z]{2,}[А-ЯЁA-Z0-9]*(?:-[А-ЯЁA-Z0-9]+)*")
+#: Пунктуация, срезаемая с краёв токена перед сверкой («ПЗУ?» → «пзу»).
+_DESIGNATOR_STRIP = ".,?!;:()[]\"«»"
 
 #: К-38: слово нормы с зависимым словом — тоже вопрос о значении.
 #: Живой вопрос владельца 25.11.2026 «Момент затяжки лап редуктора ВР-14»:
@@ -224,17 +237,37 @@ def _norm_phrase_parameter(tokens: list[str]) -> str:
     return ""
 
 
+def _is_value_marker(token: str) -> bool:
+    """Токен вопроса — маркер значения (целый токен или префикс стема)."""
+    return (token in _VALUE_MARKER_TOKENS
+            or token.startswith(_VALUE_MARKER_STEMS))
+
+
+def _question_designators(question: str) -> set[str]:
+    """Обозначения в исходном вопросе («ПЗУ», «МВ-1200»), в нижнем
+    регистре — для сверки с нормализованными токенами (К-65)."""
+    result: set[str] = set()
+    for raw in question.split():
+        cleaned = raw.strip(".,?!;:()[]\"«»")
+        if _DESIGNATOR_RE.fullmatch(cleaned):
+            result.add(cleaned.lower().replace("ё", "е"))
+    return result
+
+
 def is_value_question(question: str) -> tuple[bool, str, list[str]]:
     """Вопрос-значение? → (да/нет, параметр, основы объектов).
 
-    Маркеры значения — «какое», «каков», «сколько», «в каких пределах»,
-    «минимальное/минимальный», «максимальное/максимальный» (по префиксу
-    стема токена). К-38: слово нормы с зависимым словом («момент затяжки»,
+    Маркеры значения — целые токены «какой/какие/каков…» (К-65; прежний
+    префикс «как» ловил «каких» и одиночное «как») и префиксы стем
+    «скольк», «минимал», «максимал», «предел» («в каких пределах»).
+    К-38: слово нормы с зависимым словом («момент затяжки»,
     «давление масла») — тоже маркер значения; формулировки про
     измерительный прибор — нет. Процедурное намерение («как регулировать»,
     «порядок проверки», «как заменить», «как проверить») отключает канал.
     Параметр — существительное из словаря :data:`_PARAMETERS`; объекты —
-    основы остальных значимых слов (минус служебные и параметр).
+    основы остальных значимых слов (минус служебные и параметр);
+    обозначение из 2+ заглавных в исходном вопросе («ПЗУ») сохраняется
+    даже короче 4 знаков (К-65).
     """
     normalized = normalize_for_search(question)
     if _PROCEDURAL_RE.search(normalized):
@@ -245,7 +278,7 @@ def is_value_question(question: str) -> tuple[bool, str, list[str]]:
     if _TOOL_RE.search(normalized):
         return False, "", []
     tokens = normalized.split()
-    marker = any(token.startswith(_VALUE_MARKER_STEMS) for token in tokens)
+    marker = any(_is_value_marker(token) for token in tokens)
     if not marker:
         # К-38: слово нормы вместо маркера («момент затяжки», «давление
         # масла»); одиночное слово параметра — по-прежнему не вопрос о
@@ -255,25 +288,31 @@ def is_value_question(question: str) -> tuple[bool, str, list[str]]:
     parameter = ""
     parameter_stem = ""
     objects: list[str] = []
+    designators = _question_designators(question)
     for token in tokens:
-        if len(token) < 4:
+        cleaned = token.strip(_DESIGNATOR_STRIP)
+        if len(cleaned) < 4:
+            # К-65: короткое обозначение («пзу») — предмет вопроса,
+            # не выбрасывать.
+            if cleaned in designators:
+                objects.append(cleaned)
             continue
-        if token.startswith(_VALUE_MARKER_STEMS):
+        if _is_value_marker(cleaned):
             continue
-        if token in _STOPWORDS:
+        if cleaned in _STOPWORDS:
             continue
         if parameter == "":
             for name, stem in _PARAMETERS.items():
-                if token.startswith(stem):
+                if cleaned.startswith(stem):
                     parameter = name
                     parameter_stem = stem
                     break
             if parameter:
                 continue
-        if token.isdigit() or "-" in token:
-            objects.append(token)          # обозначение — как есть
+        if cleaned.isdigit() or "-" in cleaned:
+            objects.append(cleaned)        # обозначение — как есть
             continue
-        objects.append(_stem(token))
+        objects.append(_stem(cleaned))
     return True, parameter, objects[:2]
 
 
