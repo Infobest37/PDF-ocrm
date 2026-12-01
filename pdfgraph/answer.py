@@ -31,7 +31,8 @@ from pdfgraph.query import (
     techcard_section_more,
     vector_search,
 )
-from pdfgraph.techcard_card import TechCard, collect_techcards
+from pdfgraph.techcard_card import (TechCard, collect_techcards,
+                                    techcard_variant_rows)
 from pdfgraph.norms import _PROC_WINDOW_RE
 from pdfgraph.store import Store
 from pdfgraph.textclean import clean_search_text
@@ -91,6 +92,14 @@ class Answer:
     #: Ф2.5: карточки карт для отображения (по одной на запрошенный
     #: суффикс); в ранжирование, claims и проверку цитат не попадает.
     techcard: list[TechCard] = field(default_factory=list)
+    #: К-68: карта с тем же номером живёт в нескольких книгах — варианты
+    #: по одной строке на книгу. Строки-ссылки (книга, лист, наименование),
+    #: не цитаты: claims и verify их не считают. Заполнены, когда карта
+    #: есть больше чем в одной книге; ответ печатается с кодом 3.
+    techcard_variants: list[dict] = field(default_factory=list)
+    #: К-68: карты с близким номером — другая карта, не эта. Пометка
+    #: «похожий номер», в основной список и счёт цитат не входит.
+    techcard_similar: list[dict] = field(default_factory=list)
     applicability_warning: str = ""
     #: Ф2.10: статус «нормы не нашёл» для вопроса о параметре (давление,
     #: температура, …): где искал и что нашлось вместо нормы. Строка,
@@ -1729,13 +1738,159 @@ def prefer_purpose_order(store: Store, question: str,
     found = _purpose_promoted(store, question, top, texts,
                               _purpose_object_terms(question),
                               question_designators(question))
-    if not found or found == list(range(len(found))):
-        # Формулы нет ни у кого или она уже у лидера — порядок прежний.
+    if found and found != list(range(len(found))):
+        promoted = {id(top[index]) for index in found}
+        first = [fragment for fragment in fragments if id(fragment) in promoted]
+        rest = [fragment for fragment in fragments
+                if id(fragment) not in promoted]
+        return first + rest
+    if found:
+        # Формула уже у лидера — порядок прежний.
         return list(fragments)
-    promoted = {id(top[index]) for index in found}
-    first = [fragment for fragment in fragments if id(fragment) in promoted]
-    rest = [fragment for fragment in fragments if id(fragment) not in promoted]
-    return first + rest
+    # К-46: обозначение есть, а формулы нет в топ-5 — лист назначения
+    # ищется по корпусу: он может вообще не входить в выдачу (К-62:
+    # РТЭ кн. 7 л. 16 для ИН-4 — лексика ранг 14, вектор глубже топ-50).
+    designators = question_designators(question)
+    if designators:
+        leader_score = fragments[0].score if fragments else 0.0
+        sheet = purpose_sheet_by_designator(store, question, designators[0],
+                                            leader_score)
+        if sheet is not None:
+            for position, fragment in enumerate(fragments):
+                if str(fragment.document) == str(sheet.document) \
+                        and int(fragment.page) == int(sheet.page):
+                    return [fragment] + [other for index, other
+                                         in enumerate(fragments)
+                                         if index != position]
+            return [sheet] + list(fragments)
+    return list(fragments)
+
+
+#: К-46: формула назначения/состава рядом с обозначением объекта.
+#: «Контактор предназначен…» на соседней строке — формула чужого
+#: предмета; предмет вопроса — тот, у чьего обозначения стоит формула
+#: в окне. Состав («в комплект … входят … ИН-4») тоже формула (К-62).
+_PURPOSE_FORMULA_WINDOW_RE = re.compile(
+    r"предназнач\w*|служит\s+для|используется\s+для|применяется\s+для"
+    r"|в\s+комплект\w*|в\s+состав\w*|входит|входят")
+#: Окно вокруг обозначения для проверки формулы (знаков).
+PURPOSE_FORMULA_WINDOW = 150
+#: Границы сниппета нового лидера от вхождения обозначения (знаки).
+PURPOSE_SNIPPET_BACK = 160
+PURPOSE_SNIPPET_FORWARD = 240
+#: Сколько кандидатов из FTS проверяется точной сверкой и формулой.
+PURPOSE_CORPUS_LIMIT = 200
+
+
+def _purpose_designator_patterns(designator: str) -> list[str]:
+    """Нормализованные формы обозначения для LIKE по pages_fts (К-46).
+
+    Учитывает запись без дефиса/с пробелом и пару З↔3 (К-37).
+    """
+    from pdfgraph.gates import _has_digit
+
+    norm = normalize_for_search(designator)
+    forms = [norm, norm.replace("-", " "), re.sub(r"[-./\s]", "", norm)]
+    if _has_digit(designator):
+        if "з" in norm:
+            forms.append(norm.replace("з", "3"))
+        elif "3" in norm:
+            forms.append(norm.replace("3", "з"))
+    patterns: list[str] = []
+    for form in forms:
+        like = f"%{form}%"
+        if form and like not in patterns:
+            patterns.append(like)
+    return patterns
+
+
+def _purpose_window_formula(text_norm: str, designator: str) -> bool:
+    """Формула назначения стоит рядом с обозначением объекта (К-46)."""
+    variants = [pattern[1:-1]
+                for pattern in _purpose_designator_patterns(designator)]
+    for variant in variants:
+        start = 0
+        while True:
+            pos = text_norm.find(variant, start)
+            if pos < 0:
+                break
+            window = text_norm[max(0, pos - PURPOSE_FORMULA_WINDOW):
+                               pos + len(variant) + PURPOSE_FORMULA_WINDOW]
+            if _PURPOSE_FORMULA_WINDOW_RE.search(window):
+                return True
+            start = pos + 1
+    return False
+
+
+def _purpose_kind_rank(kind: str) -> int:
+    """Порядок выбора корпусного листа назначения (К-46)."""
+    return {"purpose": 0, "scheme": 1, "other": 2,
+            "techcard": 3}.get(kind, 4)
+
+
+def purpose_sheet_by_designator(store: Store, question: str,
+                                designator: str,
+                                leader_score: float) -> Fragment | None:
+    """К-46: лист назначения объекта по корпусу, а не только по выдаче.
+
+    Лист с формулой объекта может вообще не входить в выдачу (К-62:
+    РТЭ кн. 7 л. 16 для ИН-4). Кандидаты — листы FTS с обозначением;
+    точность — ``_designator_in_text`` (З↔3, латиница) и формула
+    назначения в окне рядом с обозначением. Порядок выбора: purpose →
+    scheme → other → techcard; листы catalog/title/contents лидером не
+    становятся (Д1б). ``snippet`` — дословный срез ``pages.text`` вокруг
+    вхождения обозначения, поэтому проверка цитат не затрагивается.
+    """
+    patterns = _purpose_designator_patterns(designator)
+    if not patterns:
+        return None
+    sql = ("SELECT pg.document, pg.page, pg.system_code, "
+           "pg.subsystem_code, pg.text, pg.page_kind "
+           "FROM pages_fts AS fts JOIN pages AS pg "
+           "ON pg.document = fts.document "
+           "AND pg.page = CAST(fts.page AS INTEGER) WHERE ("
+           + " OR ".join("fts.body LIKE ?" for _ in patterns)
+           + ") ORDER BY pg.document, pg.page")
+    try:
+        rows = store._connection.execute(sql, patterns).fetchall()
+    except sqlite3.Error as error:
+        logger.warning("К-46: поиск листа назначения недоступен: %s",
+                       error)
+        return None
+    from pdfgraph.gates import _designator_in_text
+
+    candidates: list[tuple] = []
+    for row in rows[:PURPOSE_CORPUS_LIMIT]:
+        document, page, system_code, subsystem_code, text, kind = row
+        if not text or kind in PAGE_KIND_FORBIDDEN_LEADER:
+            continue
+        if not _designator_in_text(text, designator):
+            continue
+        if not _purpose_window_formula(normalize_for_search(text),
+                                       designator):
+            continue
+        candidates.append((document, page, system_code, subsystem_code,
+                           text, kind))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (_purpose_kind_rank(item[5]),
+                                      str(item[0]), int(item[1])))
+    document, page, system_code, subsystem_code, text, _kind = candidates[0]
+    lowered = text.lower()
+    pos = -1
+    for variant in (normalize_for_search(designator), designator.lower()):
+        pos = lowered.find(variant)
+        if pos >= 0:
+            break
+    if pos < 0:
+        pos = 0
+    start = max(0, pos - PURPOSE_SNIPPET_BACK)
+    end = min(len(text), pos + PURPOSE_SNIPPET_FORWARD)
+    return Fragment(document=document, page=int(page),
+                    system_code=system_code or "",
+                    subsystem_code=subsystem_code or "",
+                    snippet=text[start:end], char_start=start,
+                    char_end=end, score=leader_score, kind="text")
 
 
 def without_foreign_aggregate(store: Store, question: str,
@@ -2414,6 +2569,11 @@ def build_answer(
     # Ф2.5: карточки карт вместо человеческого абзаца; Claim.text
     # (дословный сниппет-цитата) и verify не меняются.
     answer.techcard = collect_techcards(store, question, answer.fragments)
+    # К-68: номер карты живёт в нескольких книгах — варианты по строкам и
+    # пометка близкого номера (строка «похожий номер, не эта карта»).
+    # Строки-ссылки, не цитаты: claims и verify их не считают.
+    answer.techcard_variants, answer.techcard_similar = techcard_variant_rows(
+        store, question)
     # Ф2.3: человеческое начало ответа — Claim.answer_text; Claim.text
     # (дословный сниппет-цитата) и verify не меняются. Для карточных
     # ответов абзац не собирается (Ф2.5).

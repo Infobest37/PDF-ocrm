@@ -316,6 +316,11 @@ def _print_json(answer: Answer, rows: list[dict], verified: bool) -> None:
                                for card in answer.techcard]
     # Д1б: в вариантах уточнения есть «▸» — консоль cp1251 её не кодирует;
     # _safe_print меняет только вывод консоли, JSON-данные не трогаются.
+    # К-68: та же оговорка для длинного тире в строке вариантов карты.
+    if getattr(answer, "techcard_variants", None):
+        payload["techcard_variants"] = list(answer.techcard_variants)
+    if getattr(answer, "techcard_similar", None):
+        payload["techcard_similar"] = list(answer.techcard_similar)
     _safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
@@ -367,9 +372,26 @@ def _print_text(answer: Answer, rows: list[dict], verified: bool,
         display = (explain_display(store, answer)
                    if is_explain_question(answer.question)
                    else value_display(store, answer))
-    if answer.techcard:
+    if getattr(answer, "techcard_variants", None):
+        # К-68: карта есть в нескольких книгах — варианты строками, по
+        # одной на книгу; выбор за инженером (уточнение, код 3).
+        print(f"Карта {answer.techcard_variants[0]['number']} есть в "
+              f"{len(answer.techcard_variants)} книгах — уточните, какая нужна:")
+        for row in answer.techcard_variants:
+            title = f" — {row['title']}" if row.get("title") else ""
+            print(f"  - {row['document']} лист {row['page']}{title}")
+    if getattr(answer, "techcard_similar", None):
+        # К-68: близкий номер — другая карта; пометка, не ответ.
+        print("  Похожий номер, не эта карта:")
+        for row in answer.techcard_similar:
+            title = f" — {row['title']}" if row.get("title") else ""
+            print(f"  - {row['note']}: {row['document']} лист "
+                  f"{row['page']}{title}")
+    if answer.techcard and not getattr(answer, "techcard_variants", None):
         # Ф2.5: карточный ответ — блок карты без сырых сниппетов; цитаты
-        # проверяются дальше (блок «Доказательства»).
+        # проверяются дальше (блок «Доказательства»). К-68: когда карт
+        # несколько, выше уже напечатаны варианты по книгам — повторять
+        # карточку первой книги значит показать её как единственную.
         for card in answer.techcard:
             print(f"Карта {card.number}")
             if card.title:
@@ -603,7 +625,10 @@ def _cmd_ask(args: argparse.Namespace) -> int:
         store.close()
     if (answer is not None and not answer.refusal
             and (answer.clarification
-                 or getattr(answer, "engine_choice", None))):
+                 or getattr(answer, "engine_choice", None)
+                 # К-68: карта есть в нескольких книгах — это уточнение
+                 # «какая книга нужна», цитат нет (инвариант §1.4).
+                 or getattr(answer, "techcard_variants", None))):
         return 3
     return 0 if verified else 1
 

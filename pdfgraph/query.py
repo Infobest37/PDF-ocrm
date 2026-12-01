@@ -100,9 +100,10 @@ _TECHCARD_EXPR_RE = re.compile(
 #: Б6/Ф1.36б: карта-число в книгах по двигателю («ТЕХНОЛОГИЧЕСКАЯ
 #: КАРТА № 703»). Слово «карта» или знак «№» обязательны — иначе «703»
 #: в «давление 703»/«страница 703» признавался бы картой; «№», пробелы
-#: и ведущие нули не значимы.
+#: и ведущие нули не значимы. К-68: сокращение «тех карта» — та же карта
+#: (инженер пишет «тех карта 202», а не «технологическая карта 202»).
 _TECHCARD_PLAIN_RE = re.compile(
-    r"(?:(?:технологическая\s+)?карт[аы]\s*№?\s*|№\s*)0*(\d{2,4})$",
+    r"(?:(?:(?:технологическая|тех)\.?\s+)?карт[аы]\s*№?\s*|№\s*)0*(\d{2,4})$",
     re.IGNORECASE,
 )
 
@@ -129,6 +130,10 @@ _TECHCARD_CODE_WITH_SUFFIX_RE = re.compile(
     r"^\d{2,3}\.\d{2}\.\d{2}\s*[a-zа-я]\d?$", re.IGNORECASE,
 )
 _TECHCARD_NUMBER_RE = re.compile(r"^№?\s*\d{2,4}$")
+#: К-68: голый номер карты без слова «карта» и без «№» («202»); ведущие
+#: нули не значимы. Ветка поиска включает её только при наличии такой
+#: карты в корпусе — «давление 202» и «страница 202» остаются поиском.
+_BARECARD_NUMBER_RE = re.compile(r"^0*(\d{2,4})$")
 _REGULATION_DOCUMENT_TERMS = ("Регламент", "РЕГЛАМЕНТ", "регламент")
 _TECHNICAL_MANUAL_DOCUMENT_TERMS = (
     "РТЭ", "ртэ", "Руководство", "РУКОВОДСТВО", "руководство",
@@ -333,6 +338,17 @@ def search(
         # на листе, см. gates.card_number_occurrences); иначе прежняя
         # number-ветка (номер таблички, страницы и т.п.).
         return _search_number_query(store, stripped, aircraft_type, limit)
+
+    # К-68: голый номер без слова «карта»/«№» («202») тоже может быть
+    # картой: карты двигателя нумеруются простыми числами. Ветка срабатывает
+    # только когда такая карта в корпусе есть, — иначе число остаётся
+    # числом (прежний поиск).
+    bare = _BARECARD_NUMBER_RE.fullmatch(stripped)
+    if bare is not None:
+        card_hits = _search_techcard(store, bare.group(1), [], aircraft_type,
+                                     limit)
+        if card_hits:
+            return card_hits
 
     if _TECHCARD_QUERY_RE.fullmatch(stripped):
         return _search_number_query(store, stripped, aircraft_type, limit)
