@@ -248,12 +248,37 @@ def _ollama_reply(prompt: str, model: str) -> str:
     return text if isinstance(text, str) else ""
 
 
+def _is_truncated(body: dict) -> bool:
+    """Обрыв ответа по лимиту: ``finish_reason == "length"`` у первого выбора."""
+    choices = body.get("choices") or []
+    if not choices:
+        return False
+    return choices[0].get("finish_reason") == "length"
+
+
+def _content_of(body: dict) -> str:
+    """Текст ответа модели или пустая строка, если его нет."""
+    choices = body.get("choices") or []
+    if not choices:
+        return ""
+    message = choices[0].get("message") or {}
+    content = message.get("content")
+    return content if isinstance(content, str) else ""
+
+
 def _call_llm(settings: LLMSettings, messages: list[dict]) -> str:
     """Call the configured OpenAI-compatible provider (aitunnel by default).
 
     Credentials are supplied only by the GUI's QSettings profile; this
     function never reads an API-key environment variable. Provider failures
     raise ``RuntimeError`` so the calling operation can choose its fallback.
+
+    К-66: пустой ответ и обрыв по лимиту (``finish_reason="length"``) —
+    недетерминированный результат «думающей» модели, поэтому один такой
+    ответ повторяется один раз. Лимит ``max_tokens`` при этом не
+    меняется: замер 01.12.2026 показал, что повтор даёт 6/6 ответов при
+    0.72 токена на знак, а подъём лимита до 8000 — те же 6/6 при 2.22
+    токена на знак, то есть втрое дороже.
     """
     base_url = settings.base_url.strip().rstrip("/")
     if not settings.api_key.strip():
@@ -265,6 +290,8 @@ def _call_llm(settings: LLMSettings, messages: list[dict]) -> str:
         "max_tokens": settings.max_tokens,
     }
     headers = {"Authorization": f"Bearer {settings.api_key}"}
+    body: dict = {}
+    retried_truncation = False
     for attempt in range(2):
         try:
             body = _post_json(
@@ -291,10 +318,21 @@ def _call_llm(settings: LLMSettings, messages: list[dict]) -> str:
         except Exception as exc:
             detail = str(exc).replace(settings.api_key, "[redacted]")
             raise RuntimeError(f"LLM API ошибка: {detail}") from exc
-    choices = body.get("choices") or []
-    message = choices[0].get("message") or {}
-    content = message.get("content")
-    if not isinstance(content, str) or not content.strip():
+    # К-66: один повтор на обрыв по лимиту или пустой ответ.
+    if attempt == 0 and not retried_truncation and (
+            _is_truncated(body) or not _content_of(body).strip()):
+        retried_truncation = True
+        logger.debug("К-66: ответ пуст или оборван по лимиту — один повтор")
+        body = _post_json(
+            base_url + "/chat/completions", payload, headers,
+            timeout=LLM_TIMEOUT_SECONDS,
+        )
+        if _is_truncated(body):
+            logger.warning(
+                "К-66: ответ модели оборван по max_tokens=%s и после повтора",
+                settings.max_tokens)
+    content = _content_of(body)
+    if not content.strip():
         raise RuntimeError("LLM API вернул пустой ответ")
     return content
 
