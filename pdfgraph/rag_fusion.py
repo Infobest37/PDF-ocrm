@@ -1115,6 +1115,11 @@ def formulate_answer(store: Store, question: str,
         return None
     pages: list[dict] = []
     seen: set[tuple[str, int]] = set()
+    # К74: лист-обрывок в пул модели не идёт — на разрушенных колонках она
+    # формулирует по мусору. Модель не зовётся, если содержательных листов
+    # не осталось: правила решают, ответ выдаётся цитатами.
+    from pdfgraph.answer import is_shredded_page
+
     for fragment in fragments:
         key = (fragment.document, fragment.page)
         if key in seen:
@@ -1122,6 +1127,10 @@ def formulate_answer(store: Store, question: str,
         seen.add(key)
         text = store.page_text(fragment.document, fragment.page)
         if not text.strip():
+            continue
+        if is_shredded_page(text):
+            logger.debug("К74: лист-обрывок не в пуле модели %s:%s",
+                         fragment.document, fragment.page)
             continue
         pages.append({"document": fragment.document,
                       "page": fragment.page,

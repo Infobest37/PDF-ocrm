@@ -894,6 +894,83 @@ PAGE_KIND_TOP_FRAGMENTS = 10
 #: Типы, которые не могут быть лидером ответа о назначении (Д1б).
 PAGE_KIND_FORBIDDEN_LEADER = ("catalog", "title", "contents")
 
+# --- К74: лист-обрывок -----------------------------------------------------
+
+#: К74: верхняя граница длины листа-обрывка (замер этапа 1,
+#: ``reports/leader_garbage_k74.md``). Одна длина не режет: чистые строки
+#: таблиц дефектов — 124–290 знаков. Мусорный л.39 Каталога кн.1 — 170.
+SHREDDED_MAX_CHARS = 300
+#: К74: порог доли обрывков (токены из 1–2 букв) среди буквенных токенов.
+#: Замер: у разрушенного л.39 frag 0.50, у чистых коротких faults 0.12–0.38.
+SHREDDED_FRAG_SHARE = 0.5
+
+
+def is_shredded_page(text: str) -> bool:
+    """К74: лист-обрывок — короткий и почти весь из обрывков OCR.
+
+    Правило замера этапа 1: ``len(text) < :data:`SHREDDED_MAX_CHARS``` и
+    ``rescan_features(text)["frag_share"] >= :data:`SHREDDED_FRAG_SHARE```.
+    Метрика — существующая :func:`pdfprepare.quality.rescan_features`
+    (калибровка 29.10, ловит 115 листов = 0,84 % корпуса); своей копии
+    логики не заводим. Готовый :func:`pdfprepare.quality.rescan_component`
+    здесь не годится: его порог frag ≥ 0.85 мусорный л.39 (0.50) пропускает.
+
+    Пустой текст обрывком НЕ считается: пустой лист — граница раздела, это
+    не дефект скана (``.clinerules`` §4). Длинный лист с обрывками тоже не
+    обрывок: у деревьев SAFIR и эталона Д10 frag доходит до 0.24–0.27, но
+    текст цельный и читается.
+    """
+    if not text:
+        return False
+    if len(text) >= SHREDDED_MAX_CHARS:
+        return False
+    from pdfprepare.quality import rescan_features
+
+    return rescan_features(text)["frag_share"] >= SHREDDED_FRAG_SHARE
+
+
+def _page_is_shredded(store: Store, fragment: object) -> bool:
+    """К74: текст листа фрагмента — обрывок; недоступный текст — нет.
+
+    Ошибка чтения листа не повод двигать порядок выдачи: правило молчит
+    (безопасная сторона, как в :func:`_fragment_page_kind`).
+    """
+    document = str(getattr(fragment, "document", "") or "")
+    page = getattr(fragment, "page", None)
+    if not document or page is None:
+        return False
+    try:
+        text = store.page_text(document, int(page))
+    except (sqlite3.Error, TypeError, ValueError, AttributeError) as error:
+        logger.warning("К74: текст листа %s:%s недоступен: %s",
+                       document, page, error)
+        return False
+    return is_shredded_page(text or "")
+
+
+def demote_shredded_leader(store: Store, fragments: list
+                           ) -> list:
+    """К74: лист-обрывок не может быть лидером ответа.
+
+    Лидер-обрывок уходит в конец списка; лидером становится следующий
+    содержательный фрагмент. Состав выдачи, ``snippet`` и ``score``
+    не меняются — двигается только порядок. Все листы обрывки (или
+    лидер не обрывок) — список возвращается тем же объектом, поведение
+    прежнее: правила решают, спускать некого.
+
+    Лист-обрывок из выдачи НЕ удаляется: он остаётся в списке листов и
+    в соседях (``collect_neighbors``), запрет только на лидерство и на
+    пул модели (:func:`pdfgraph.rag_fusion.formulate_answer`).
+    """
+    if len(fragments) < 2 or not _page_is_shredded(store, fragments[0]):
+        return fragments
+    content = [fragment for fragment in fragments[1:]
+               if not _page_is_shredded(store, fragment)]
+    if not content:
+        return fragments
+    rest = [fragment for fragment in fragments[1:] if fragment not in content]
+    return content + rest + [fragments[0]]
+
 
 @dataclass
 class PageKindOutcome:
@@ -1144,6 +1221,10 @@ def page_kind_verdict(store: Store, question: str, fragments: list
                                    f"листов типа {labels} в базе нет")
         for index, kind in enumerate(kinds):
             if kind in allowed:
+                # К74: лист-обрывок в лидеры не поднимается — берём
+                # следующий содержательный того же типа.
+                if _page_is_shredded(store, fragments[index]):
+                    continue
                 promoted = [fragments[index]] + [
                     fragment for position, fragment
                     in enumerate(fragments) if position != index]
@@ -1164,6 +1245,9 @@ def page_kind_verdict(store: Store, question: str, fragments: list
         return PageKindOutcome("annotate", intent, list(fragments), note)
     for index, kind in enumerate(kinds):
         if kind in allowed:
+            # К74: лист-обрывок в лидеры не поднимается (см. выше).
+            if _page_is_shredded(store, fragments[index]):
+                continue
             promoted = [fragments[index]] + [
                 fragment for position, fragment in enumerate(fragments)
                 if position != index]
@@ -2203,6 +2287,12 @@ def _build_answer_core(
     # (в том числе выше таблиц каталога). Состав выдачи и score прежние.
     if purpose_order_enabled():
         fragments = prefer_purpose_order(store, search_question, fragments)
+    # К74 (замер этапа 1): лидер-обрывок — короткий лист, почти весь из
+    # обрывков OCR (л.39 Каталога кн.1: 170 знаков, frag 0.50) — уступает
+    # первое место следующему содержательному листу. Состав выдачи, score
+    # и поиск прежние; лист остаётся в списке листов и в соседях. Правило
+    # стоит до гейтов и до синтеза: гейты и модель видят уже нового лидера.
+    fragments = demote_shredded_leader(store, fragments)
     mode = "rag-fusion" if use_rag_fusion else "обычный поиск"
     synthesis_enabled = bool(
         use_synthesis and llm_settings is not None
