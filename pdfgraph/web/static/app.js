@@ -190,6 +190,19 @@ function techcardNode(card) {
   return box;
 }
 
+/* К-71: вывод сервера (`claims[0]`) — формулировка модели (К-61:
+   «Сформулировано моделью …», `pdfgraph/web/app.py:404`); печатается
+   первым блоком на любой ветке показа — правило К-61 «вывод — вместе с
+   дословными цитатами и ссылкой на лист» действует всегда.
+   Остальные `claims` — сырые подписи листов (заголовки, текст техкарты),
+   они дублируют то, что и так показано в карточке листа и в цитатах
+   ниже, поэтому на экран не выводятся (`.clinerules` §1 п.8: вывод,
+   карточка и цитаты — разные блоки). */
+function modelClaimNodes(claims) {
+  const first = (claims || [])[0];
+  return first ? [el("p", "answer-text", first.text)] : [];
+}
+
 function renderAnswer(message, payload) {
   if (payload.techcard && payload.techcard.length) {
     /* Ф2.5: карточный ответ вместо нарезки цитат; цитаты проверяются
@@ -205,7 +218,11 @@ function renderAnswer(message, payload) {
        дословная цитата свёрнута (<details>, по умолчанию закрыт).
        Г2: объяснительный вопрос — та же структура; note — пометка
        fallback («Точного описания… Вот что там есть:») или честная
-       фраза «описание не нашёл». */
+       фраза «описание не нашёл».
+       К-71: вывод модели идёт первым блоком и здесь — правило К-61
+       «вывод — вместе с дословными цитатами и ссылкой на лист»
+       действует на любой ветке показа; при расхождении верна цитата. */
+    for (const node of modelClaimNodes(payload.claims)) message.append(node);
     if (display.note) {
       message.append(el("p", "applicability-warning", display.note));
     }
@@ -237,9 +254,7 @@ function renderAnswer(message, payload) {
     details.append(el("pre", "citation-raw", display.quote));
     message.append(details);
   } else {
-    for (const claim of payload.claims) {
-      message.append(el("p", "answer-text", claim.text));
-    }
+    for (const node of modelClaimNodes(payload.claims)) message.append(node);
   }
   for (const citation of payload.citations) {
     message.append(citationNode(citation));
