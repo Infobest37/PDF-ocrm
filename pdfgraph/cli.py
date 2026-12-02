@@ -1352,18 +1352,18 @@ def main(argv: list[str]) -> int:
              "without the flag the run is single-shot.")
     ask_parser.add_argument(
         "--synthesis", action="store_true",
-        help="К73: ask the configured LLM to summarise the found sheets "
-             "(same as the GUI synthesis checkbox). Model settings come "
-             "from PDFGRAPH_WEB_MODEL_*; without a key the usual "
-             "extractive answer is printed with a notice.")
+        help="К73: модель пересказывает найденные листы отдельным блоком "
+             "(как галочка синтеза в GUI). Настройки — из "
+             "PDFGRAPH_WEB_MODEL_*; нет ключа или сбой — обычный ответ "
+             "по правилам с уведомлением. Коды выхода не меняются.")
     ask_parser.add_argument(
         "--rag-fusion", dest="rag_fusion", action="store_true",
-        help="К73: let the LLM expand the query for the search step "
-             "(the same channel the web prototype uses).")
+        help="К73: модель расширяет запрос для шага поиска (тот же канал, "
+             "что в вебе).")
     ask_parser.add_argument(
         "--no-llm", dest="no_llm", action="store_true",
-        help="К73: force the model off even when the key is configured; "
-             "wins over --synthesis and --rag-fusion.")
+        help="К73: выключить модель даже при заданном ключе; сильнее "
+             "--synthesis и --rag-fusion.")
     ask_parser.set_defaults(handler=_cmd_ask)
 
     mark_parser = commands.add_parser(
