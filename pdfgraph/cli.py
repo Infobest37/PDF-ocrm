@@ -30,6 +30,17 @@ Subcommands
     рядом с графом (максимум три последние реплики); третье уточнение
     подряд превращается в детерминированный отказ о «лимите уточнений»
     (код 1). Без ``--context`` поведение прежнее одиночное.
+    К73: модель в консоли включается только явными флагами — ``--synthesis``
+    (пересказ найденных листов, как галочка синтеза в GUI) и ``--rag-fusion``
+    (расширение запроса моделью для поиска); ``--no-llm`` гасит оба даже при
+    заданном ключе. Без флагов ``ask`` работает как раньше, ключ не читается.
+    Ключ и адрес берутся из ``PDFGRAPH_WEB_MODEL_*`` через
+    :func:`pdfgraph.rag_fusion.web_model_settings`. Вывод модели печатается
+    отдельным блоком «Сформулировано моделью» перед цитатами (в ``--json`` —
+    поля ``formulation``/``model_notice``); цитаты остаются дословными и
+    проверяются :func:`pdfgraph.verify.verify_citations`. Нет ключа, сбой
+    вызова или неподтвердившийся вывод — обычный ответ по правилам плюс
+    уведомление; коды выхода от модели не зависят (судья — правила).
 
 ``emb-index <store_path> [--chunk-size N] [--rebuild]``
     Ф1.0: пересчитывает флаги «продолжение таблицы» и строит постраничный
@@ -247,8 +258,15 @@ def _evidence_rows(answer: Answer, checks: list[CitationCheck],
     return rows
 
 
-def _print_json(answer: Answer, rows: list[dict], verified: bool) -> None:
-    """Machine-readable answer: claims with citations, fragments, verdict."""
+def _print_json(answer: Answer, rows: list[dict], verified: bool,
+                formulation: str = "", formulation_model: str = "",
+                model_notice: str = "") -> None:
+    """Machine-readable answer: claims with citations, fragments, verdict.
+
+    К73: ``formulation`` — пересказ листов моделью (аддитивное поле),
+    ``model_notice`` — почему вывода модели нет. Без флагов CLI оба пусты
+    и JSON прежний.
+    """
     claims = [
         {
             "text": claim.text,
@@ -321,6 +339,13 @@ def _print_json(answer: Answer, rows: list[dict], verified: bool) -> None:
         payload["techcard_variants"] = list(answer.techcard_variants)
     if getattr(answer, "techcard_similar", None):
         payload["techcard_similar"] = list(answer.techcard_similar)
+    # К73: формулировка модели — аддитивное поле, как в вебе; claims и
+    # citations остаются дословными и проверяются verify как прежде.
+    if formulation:
+        payload["formulation"] = {"text": formulation,
+                                  "model": formulation_model}
+    if model_notice:
+        payload["model_notice"] = model_notice
     _safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
@@ -340,11 +365,16 @@ def _continuation_sheet_label(store: Store, fragment, cited: set) -> str:
 
 
 def _print_text(answer: Answer, rows: list[dict], verified: bool,
-                store: Store | None = None) -> None:
+                store: Store | None = None, formulation: str = "",
+                model_notice: str = "") -> None:
     """Human-readable answer: claims, «Доказательства» block, verdict.
 
     С ``store`` лист-продолжение, чей предыдущий лист тоже процитирован,
     печатается диапазоном «листы 7–8»; без ``store`` вывод прежний.
+
+    К73: ``formulation`` — пересказ листов моделью, отдельный блок перед
+    «Доказательствами»; ``model_notice`` — честное уведомление, почему
+    вывода модели нет. Без флагов CLI оба пусты и печать прежняя.
     """
     print(f"Вопрос: {answer.question}")
     if answer.clarification and not answer.refusal:
@@ -440,6 +470,14 @@ def _print_text(answer: Answer, rows: list[dict], verified: bool,
                 printed_paragraph = True
             else:
                 print(f"  - {claim.text}")
+    # К73: отдельный блок формулировки модели перед цитатами. Подпись
+    # обязательна: это текст модели, а не дословная цитата листа (§1 п.8).
+    if formulation:
+        print("Сформулировано моделью:")
+        _safe_print(f"  {formulation}")
+        print("  ─── далее дословные цитаты листов ───")
+    if model_notice:
+        print(model_notice)
     if rows:
         by_sheet = {(fragment.document, fragment.page): fragment
                     for fragment in answer.fragments}
@@ -524,6 +562,73 @@ def _record_session(session: Session, answer: Answer) -> None:
     save_context(session)
 
 
+def _llm_plan(args: argparse.Namespace):
+    """К73: что включает модель для этого запуска ``ask``.
+
+    Возвращает четвёрку ``(use_synthesis, use_rag_fusion, settings, notice)``:
+
+    * без флагов оба флага ``False``, ``settings`` не читается вовсе —
+      поведение ``ask`` прежнее (карточка К73, пункт 1);
+    * ``--synthesis``/``--rag-fusion`` требуют ключа: он читается через
+      :func:`pdfgraph.rag_fusion.web_model_settings`, второй раз ключ не
+      разбирается;
+    * ``--no-llm`` сильнее обоих флагов — модель выключена даже при ключе.
+
+    Четвёртый элемент — уведомление для человека: флаг просили, а ключа нет.
+    """
+    if getattr(args, "no_llm", False):
+        return False, False, None, ""
+    want_synthesis = bool(getattr(args, "synthesis", False))
+    want_rag = bool(getattr(args, "rag_fusion", False))
+    if not (want_synthesis or want_rag):
+        return False, False, None, ""
+    from pdfgraph.rag_fusion import web_model_settings
+
+    settings = web_model_settings()
+    if settings is None:
+        # К-63: ключ не задан — обычный ответ по правилам, но об этом
+        # говорим явно: иначе запрошенная модель неотличима от её отсутствия.
+        return (False, False, None,
+                "Модель не задана (нет ключа PDFGRAPH_WEB_MODEL_KEY) — "
+                "показан обычный ответ по правилам.")
+    return want_synthesis, want_rag, settings, ""
+
+
+def _formulate_block(answer: Answer, settings, question: str,
+                     store: Store) -> tuple[str, str]:
+    """К73: формулировка модели и уведомление — как в вебе (К61/К63/К69).
+
+    Модель не ищет и не судит: она только пересказывает найденные листы.
+    Пустой текст означает «вывода нет»; причина — в уведомлении.
+    """
+    from pdfgraph.rag_fusion import (WEB_MODEL_UNVERIFIED_VALUES,
+                                     formulate_answer, last_rejection)
+
+    # К73: формулировка — вспомогательный слой. Сеть вызывается один раз;
+    # её сбой уже поглощён внутри formulate_answer (RuntimeError → None),
+    # поэтому здесь достаточно защиты от прочих неожиданных ошибок.
+    try:
+        text = formulate_answer(store, question, answer.fragments,
+                                settings=settings) or ""
+    except Exception as exc:  # noqa: BLE001 — ЛЮБОЙ сбой модели не отменяет ответ
+        # Правила уже решили «ответ», вызов модели не превращает его в
+        # ошибку (карточка К73: коды 0/1/2/3 от модели не зависят).
+        # Ошибка не глотается: причина уходит в лог на stderr.
+        logging.getLogger(__name__).warning(
+            "формулировка модели не удалась: %s: %s",
+            type(exc).__name__, exc)
+        return "", (f"Модель ({settings.model}) не ответила (сбой вызова: "
+                    f"{type(exc).__name__}) — показан обычный ответ "
+                    "по правилам.")
+    if text:
+        return text, ""
+    if last_rejection() == WEB_MODEL_UNVERIFIED_VALUES:
+        return "", (f"Вывод модели ({settings.model}) не прошёл проверку "
+                    "по тексту листов — показан обычный ответ по правилам.")
+    return "", (f"Модель ({settings.model}) не ответила (сбой вызова или "
+                "таймаут) — показан обычный ответ по правилам.")
+
+
 def _cmd_ask(args: argparse.Namespace) -> int:
     """Ответить на вопрос и напечатать вердикт проверки цитат.
 
@@ -565,6 +670,10 @@ def _cmd_ask(args: argparse.Namespace) -> int:
     session = None
     answer: Answer | None = None
     verified = False
+    # К73: флаги модели разбираются один раз до поиска; без флагов
+    # настройки не читаются вовсе — поведение прежнее.
+    (use_synthesis, use_rag_fusion,
+     llm_settings, llm_notice) = _llm_plan(args)
     try:
         if getattr(args, "context", None):
             try:
@@ -604,10 +713,39 @@ def _cmd_ask(args: argparse.Namespace) -> int:
             question = args.question
             engine = None
         answer = build_answer(store, question, args.aircraft_type,
+                              use_rag_fusion=use_rag_fusion,
+                              use_synthesis=use_synthesis,
+                              llm_settings=llm_settings,
                               search_mode=args.search_mode, engine=engine)
+        # К73: синтез claims — вспомогательный слой. Если модель упала
+        # («LLM недоступен: …»), поиск не повторяется: второй вызов идёт
+        # БЕЗ модели и приносит листы, которые уже были найдены. Отказ
+        # правил (не связанный с моделью) остаётся отказом как есть.
+        if (use_synthesis and answer.refusal
+                and str(answer.reason).startswith("LLM недоступен")):
+            logging.getLogger(__name__).warning(
+                "синтез claims не удался (%s) — ответ строится по правилам",
+                answer.reason)
+            answer = build_answer(store, question, args.aircraft_type,
+                                  use_rag_fusion=use_rag_fusion,
+                                  llm_settings=llm_settings,
+                                  search_mode=args.search_mode, engine=engine)
         # К-59: память исправлений — отзыв инженера (feedback.jsonl)
         # поднимает запомненный лист; журнала нет — ответ не меняется.
         answer = apply_memory(store, str(store_path), question, answer)
+        # К73: формулировка модели — только для исхода «ответ», отдельным
+        # блоком перед цитатами (как в вебе после К71). Сбой вызова и
+        # неподтвердившийся вывод дают уведомление, а не ошибку: судьёй
+        # остаются правила, код выхода от модели не зависит.
+        formulation = ""
+        model_notice = llm_notice
+        if (llm_settings is not None and not answer.refusal
+                and not answer.clarification
+                and not getattr(answer, "engine_choice", None)
+                and answer.fragments):
+            formulation, model_notice = _formulate_block(
+                answer, llm_settings, question, store)
+
         checks = verify_citations(answer, store)
         # Печать идёт до закрытия store: текстовый рендер проверяет
         # store.is_continuation у листов-продолжений, процитированных
@@ -616,9 +754,12 @@ def _cmd_ask(args: argparse.Namespace) -> int:
         verified = all_verified(checks) and not answer.refusal
         rows = _evidence_rows(answer, checks, store)
         if args.as_json:
-            _print_json(answer, rows, verified)
+            _print_json(answer, rows, verified, formulation,
+                        llm_settings.model if llm_settings else "",
+                        model_notice)
         else:
-            _print_text(answer, rows, verified, store)
+            _print_text(answer, rows, verified, store,
+                        formulation=formulation, model_notice=model_notice)
         if session is not None:
             _record_session(session, answer)
     finally:
@@ -1209,6 +1350,20 @@ def main(argv: list[str]) -> int:
              "merged with the topic of the last clarification and the "
              "dialogue is kept in dialog-ID.json next to the store; "
              "without the flag the run is single-shot.")
+    ask_parser.add_argument(
+        "--synthesis", action="store_true",
+        help="К73: ask the configured LLM to summarise the found sheets "
+             "(same as the GUI synthesis checkbox). Model settings come "
+             "from PDFGRAPH_WEB_MODEL_*; without a key the usual "
+             "extractive answer is printed with a notice.")
+    ask_parser.add_argument(
+        "--rag-fusion", dest="rag_fusion", action="store_true",
+        help="К73: let the LLM expand the query for the search step "
+             "(the same channel the web prototype uses).")
+    ask_parser.add_argument(
+        "--no-llm", dest="no_llm", action="store_true",
+        help="К73: force the model off even when the key is configured; "
+             "wins over --synthesis and --rag-fusion.")
     ask_parser.set_defaults(handler=_cmd_ask)
 
     mark_parser = commands.add_parser(

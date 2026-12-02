@@ -254,11 +254,15 @@ def test_cli_ask_closes_store_only_after_printing(tmp_path, capsys,
     captured: dict = {}
     real_print_text = cli._print_text
 
-    def spy(answer, rows, verified, store_arg=None):
-        """Печатать при живом store; запомнить соединение для проверки."""
+    def spy(answer, rows, verified, store_arg=None, **kwargs):
+        """Печатать при живом store; запомнить соединение для проверки.
+
+        К73: ``**kwargs`` — новые именованные аргументы ``_print_text``
+        (формулировка модели) пробрасываются в настоящую печать как есть.
+        """
         store_arg._connection.execute("SELECT 1").fetchone()  # открыт ещё
         captured["connection"] = store_arg._connection
-        real_print_text(answer, rows, verified, store_arg)
+        real_print_text(answer, rows, verified, store_arg, **kwargs)
 
     monkeypatch.setattr(cli, "_print_text", spy)
     assert cli.main(["ask", "радиомаяк ПАРМ-406А", "--store", store]) == 0
