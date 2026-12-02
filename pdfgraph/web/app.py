@@ -345,7 +345,9 @@ def create_app(store_path: str, pdf_dir: str | None = None,
                     and not answer.clarification \
                     and not getattr(answer, "engine_choice", None) \
                     and answer.fragments:
-                from pdfgraph.rag_fusion import (formulate_answer,
+                from pdfgraph.rag_fusion import (WEB_MODEL_UNVERIFIED_VALUES,
+                                                 formulate_answer,
+                                                 last_rejection,
                                                  web_model_settings)
                 model_settings = web_model_settings()
                 if model_settings is not None:
@@ -354,6 +356,14 @@ def create_app(store_path: str, pdf_dir: str | None = None,
                         settings=model_settings) or ""
                     if formulation:
                         formulation_model = model_settings.model
+                    elif last_rejection() == WEB_MODEL_UNVERIFIED_VALUES:
+                        # К-69: вывод собран, но числа/обозначения не
+                        # подтвердились по листам (§1 п.8) — говорим об
+                        # этом отдельно от сбоя вызова.
+                        model_notice = (
+                            f"Вывод модели ({model_settings.model}) не прошёл"
+                            " проверку по тексту листов — показан обычный"
+                            " ответ по правилам.")
                     else:
                         # К-63: ключ задан, а вызов упал — сказать об этом
                         # явно, иначе обычный ответ неотличим от

@@ -67,6 +67,10 @@ if TYPE_CHECKING:
 REQUEST_TIMEOUT_SECONDS = 10
 LLM_TIMEOUT_SECONDS = 30
 DEFAULT_429_RETRY_SECONDS = 5
+#: К-69: паузы перед дополнительными попытками при HTTP 503 (диагностика
+#: 01.12.2026: 9 сбоев 503 на старте серии из 100 вызовов). Порядок —
+#: две попытки: 3 с, затем 8 с; ``Retry-After`` сервера главнее.
+LLM_503_RETRY_SECONDS = (3.0, 8.0)
 OLLAMA_GENERATE_URL = "http://localhost:11434/api/generate"
 #: RRF damping constant from the original paper.
 #: RRF-константа оригинальной статьи — дефолт прямых вызовов :func:`rrf_fuse`;
@@ -292,7 +296,12 @@ def _call_llm(settings: LLMSettings, messages: list[dict]) -> str:
     headers = {"Authorization": f"Bearer {settings.api_key}"}
     body: dict = {}
     retried_truncation = False
-    for attempt in range(2):
+    # К-69: 503 — временная недоступность сервера, поэтому попытки идут
+    # отдельным счётчиком: две дополнительные сверх первой, с паузами
+    # LLM_503_RETRY_SECONDS. Повтор 429 и повтор К-66 не затрагиваются.
+    retries_503 = 0
+    attempt = 0
+    while attempt < 2:
         try:
             body = _post_json(
                 base_url + "/chat/completions", payload, headers,
@@ -300,9 +309,25 @@ def _call_llm(settings: LLMSettings, messages: list[dict]) -> str:
             )
             break
         except HTTPError as exc:
+            if exc.code == 503 and retries_503 < len(LLM_503_RETRY_SECONDS):
+                plan = LLM_503_RETRY_SECONDS[retries_503]
+                retries_503 += 1
+                delay = _retry_after_seconds(exc, default=plan)
+                logger.warning(
+                    "К-69: HTTP 503 от LLM — попытка %s/%s через %.0f с",
+                    retries_503, len(LLM_503_RETRY_SECONDS), delay)
+                time.sleep(delay)
+                # Повтор 503 не расходует итерацию: попытки 429/К-66
+                # остаются прежними (по две на вызов).
+                continue
+            if exc.code == 503:
+                raise RuntimeError(
+                    "LLM API ошибка 503: сервер недоступен,"
+                    f" повторов {retries_503} не хватило") from exc
             if exc.code == 429:
                 if attempt == 0:
                     time.sleep(_retry_after_seconds(exc))
+                    attempt += 1
                     continue
                 raise RuntimeError(
                     "429: Rate limit. Подождите и повторите.") from exc
@@ -318,6 +343,8 @@ def _call_llm(settings: LLMSettings, messages: list[dict]) -> str:
         except Exception as exc:
             detail = str(exc).replace(settings.api_key, "[redacted]")
             raise RuntimeError(f"LLM API ошибка: {detail}") from exc
+        else:
+            attempt += 1
     # К-66: один повтор на обрыв по лимиту или пустой ответ.
     if attempt == 0 and not retried_truncation and (
             _is_truncated(body) or not _content_of(body).strip()):
@@ -337,12 +364,19 @@ def _call_llm(settings: LLMSettings, messages: list[dict]) -> str:
     return content
 
 
-def _retry_after_seconds(error: HTTPError) -> float:
-    """Parse Retry-After seconds/date, defaulting to five seconds."""
+def _retry_after_seconds(error: HTTPError,
+                         default: float | None = None) -> float:
+    """Parse Retry-After seconds/date, defaulting to five seconds.
+
+    К-69: ``default`` — плановая пауза повтора 503 (3 с, затем 8 с);
+    без аргумента поведение прежнее (5 с для 429).
+    """
+    fallback = (float(DEFAULT_429_RETRY_SECONDS) if default is None
+                else float(default))
     headers = getattr(error, "headers", None) or getattr(error, "hdrs", None)
     value = headers.get("Retry-After") if headers is not None else None
     if not value:
-        return float(DEFAULT_429_RETRY_SECONDS)
+        return fallback
     try:
         return max(0.0, float(value.strip()))
     except (ValueError, AttributeError):
@@ -352,7 +386,7 @@ def _retry_after_seconds(error: HTTPError) -> float:
                 retry_at = retry_at.replace(tzinfo=timezone.utc)
             return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
         except (TypeError, ValueError, OverflowError):
-            return float(DEFAULT_429_RETRY_SECONDS)
+            return fallback
 
 
 def generate_queries(question: str, n: int = 3,
@@ -959,8 +993,22 @@ def synthesize_answer(store: Store, question: str,
 WEB_MODEL_DEFAULT_URL = "https://ml.km00.ru:8443/v1"
 WEB_MODEL_DEFAULT_NAME = "deepseek-v4.1-flash:1017"
 
-#: Пометка цитаты модели, не найденной дословно в тексте листа (К-28).
+#: К-69: пометка цитаты модели, не найденной дословно в тексте листа (К-28).
 WEB_MODEL_UNVERIFIED = "[НЕ ПОДТВЕРЖДЕНО]"
+
+#: К-69: причина «вывод не прошёл проверку по тексту листов» — для
+#: честного уведомления в вебе (второй вид отсутствия вывода, кроме К-63).
+WEB_MODEL_UNVERIFIED_VALUES = "unverified_values"
+
+#: К-69: причина последнего отказа формулировки (пустая строка — не было
+#: отказа по проверке). Сигнатура ``formulate_answer`` остаётся ``str | None``,
+#: поэтому причина передаётся отдельной функцией :func:`last_rejection`.
+_LAST_REJECTION: list[str] = [""]
+
+
+def last_rejection() -> str:
+    """К-69: причина последнего отказа формулировки (см. ``formulate_answer``)."""
+    return _LAST_REJECTION[0]
 
 _WEB_MODEL_KEY_ENV = "PDFGRAPH_WEB_MODEL_KEY"
 _WEB_MODEL_URL_ENV = "PDFGRAPH_WEB_MODEL_URL"
@@ -1060,6 +1108,9 @@ def formulate_answer(store: Store, question: str,
     """
     if settings is None:
         settings = web_model_settings()
+    # К-69: причина отказа относится к одному вызову — сбрасываем её,
+    # иначе веб прочтёт причину прошлого вопроса.
+    _LAST_REJECTION[0] = ""
     if settings is None or not fragments:
         return None
     pages: list[dict] = []
@@ -1097,4 +1148,24 @@ def formulate_answer(store: Store, question: str,
     if not prose:
         return None
     pool = _web_squash("\n".join(p["text"] for p in pages))
+    # К-69 (инвариант §1 п.8): числа, единицы и обозначения вывода сверяются
+    # с текстом листов пула; не подтвердилось хоть одно — вывода нет, веб
+    # показывает обычный ответ по правилам с честным уведомлением.
+    from pdfgraph.verify import find_unverified_values
+
+    # Номера листов пула добавляются к тексту: ссылка «лист 47» в выводе —
+    # указатель на проверенный лист, а не выдуманное значение (К-61).
+    unverified = find_unverified_values(
+        prose,
+        [p["text"] for p in pages] + [str(p["page"]) for p in pages])
+    if unverified:
+        logger.warning(
+            "К-69: вывод не прошёл проверку по листам question=%r values=%s",
+            question, ", ".join(unverified))
+        # Контракт ``formulate_answer`` — ``str | None``; причина отказа
+        # для уведомления веба пишется в лог и в журнал последней
+        # формулировки (``last_rejection``).
+        _LAST_REJECTION[0] = WEB_MODEL_UNVERIFIED_VALUES
+        return None
+    _LAST_REJECTION[0] = ""
     return _mark_unverified_quotes(prose, pool)
